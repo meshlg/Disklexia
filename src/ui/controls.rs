@@ -1,0 +1,844 @@
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::sync::Arc;
+
+use windows::Win32::Foundation::{
+    COLORREF, E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::{
+    Controls::*,
+    Input::KeyboardAndMouse::SetFocus,
+    Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+    WindowsAndMessaging::*,
+};
+use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
+
+use super::{
+    DISCLOSE_PROCESS, ID_ANALYSIS, ID_DISKS, ID_EXIT, ID_HOURLY_ONLY, ID_PATH, ID_SEARCH, Scale,
+    display,
+};
+use crate::types::{DetailRequests, ProcessKey, Snapshot};
+use display::{CYCLES_COLUMN, Disclosure, ProcessSort, ProcessTable};
+
+pub(super) fn send(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
+    unsafe { SendMessageW(hwnd, msg, Some(WPARAM(w)), Some(LPARAM(l))).0 }
+}
+
+// Handle the disclosure cell before the list starts its native selection/drag gesture.
+unsafe extern "system" fn process_input(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    id: usize,
+    parent: usize,
+) -> LRESULT {
+    unsafe {
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+            let mut hit = LVHITTESTINFO {
+                pt: POINT {
+                    x: l.0 as i16 as i32,
+                    y: (l.0 >> 16) as i16 as i32,
+                },
+                ..Default::default()
+            };
+            let row = send(hwnd, LVM_SUBITEMHITTEST, 0, &raw mut hit as isize);
+            if row >= 0 && hit.iSubItem == 0 {
+                let _ = SetFocus(Some(hwnd));
+                if msg == WM_LBUTTONDBLCLK
+                    || send(HWND(parent as *mut _), DISCLOSE_PROCESS, row as usize, 0) != 0
+                {
+                    return LRESULT(0);
+                }
+            }
+        } else if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(process_input), id);
+        }
+        DefSubclassProc(hwnd, msg, w, l)
+    }
+}
+
+struct Font {
+    handle: HFONT,
+    owned: bool,
+}
+
+impl Font {
+    fn system() -> Self {
+        unsafe {
+            let mut metrics = NONCLIENTMETRICSW {
+                cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+                ..Default::default()
+            };
+            if SystemParametersInfoW(
+                SPI_GETNONCLIENTMETRICS,
+                metrics.cbSize,
+                Some((&raw mut metrics).cast()),
+                Default::default(),
+            )
+            .is_ok()
+            {
+                let handle = CreateFontIndirectW(&metrics.lfMessageFont);
+                if !handle.is_invalid() {
+                    return Self {
+                        handle,
+                        owned: true,
+                    };
+                }
+            }
+            Self {
+                handle: HFONT(GetStockObject(DEFAULT_GUI_FONT).0),
+                owned: false,
+            }
+        }
+    }
+}
+
+impl Drop for Font {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe {
+                let _ = DeleteObject(self.handle.into());
+            }
+        }
+    }
+}
+
+const SUMMARY_COLUMNS: &[(&str, i32)] = &[
+    ("Показатель", 148),
+    ("Скорость", 104),
+    ("За 10 мин", 146),
+    ("За час", 146),
+    ("За 24 ч", 146),
+];
+const PROCESS_COLUMNS: &[(&str, i32)] = &[
+    ("PID", 80),
+    ("Процесс", 136),
+    ("Циклы ЦП", 150),
+    ("Службы", 114),
+    ("I/O сейчас", 96),
+    ("I/O за 10 мин", 146),
+    ("I/O за час", 146),
+    ("I/O за 24 ч", 146),
+    ("Учтено за 24 ч", 98),
+    ("Состояние процесса", 135),
+];
+const PROCESS_CAPTION: &str = "Процессы   ·   ▸ подробности   ·   → / ←";
+
+pub(super) struct Controls {
+    label: HWND,
+    pub disks: HWND,
+    path: HWND,
+    analysis: HWND,
+    exit: HWND,
+    summary: HWND,
+    hourly_only: HWND,
+    status: HWND,
+    caption: HWND,
+    search_label: HWND,
+    pub(super) search: HWND,
+    pub(super) processes: HWND,
+    note: HWND,
+    _font: Font,
+    scale: Scale,
+    names: RefCell<Vec<String>>,
+    last_status: RefCell<String>,
+    last_caption: RefCell<String>,
+    process_table: RefCell<ProcessTable>,
+}
+
+impl Controls {
+    pub(super) fn new(parent: HWND, instance: HINSTANCE, scale: Scale) -> Result<Self> {
+        let font = Font::system();
+        let child = |class, text, id, style, ex| -> Result<HWND> {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    ex,
+                    class,
+                    text,
+                    WS_CHILD | WS_VISIBLE | style,
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(parent),
+                    Some(HMENU(id as *mut _)),
+                    Some(instance),
+                    None,
+                )?
+            };
+            send(hwnd, WM_SETFONT, font.handle.0 as usize, 0);
+            Ok(hwnd)
+        };
+        let label = child(
+            WC_STATICW,
+            w!("Физический &диск:"),
+            110usize,
+            WS_GROUP,
+            WINDOW_EX_STYLE(0),
+        )?;
+        let disks = child(
+            WC_COMBOBOXW,
+            w!(""),
+            ID_DISKS,
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+            WINDOW_EX_STYLE(0),
+        )?;
+        let path = child(
+            WC_BUTTONW,
+            w!("&Путь по PID…"),
+            ID_PATH,
+            WS_TABSTOP,
+            WINDOW_EX_STYLE(0),
+        )?;
+        let analysis = child(
+            WC_BUTTONW,
+            w!("&Разбор I/O…"),
+            ID_ANALYSIS,
+            WS_TABSTOP,
+            WINDOW_EX_STYLE(0),
+        )?;
+        let exit = child(
+            WC_BUTTONW,
+            w!("В&ыход"),
+            ID_EXIT,
+            WS_TABSTOP,
+            WINDOW_EX_STYLE(0),
+        )?;
+        let table = |id,
+                     title,
+                     columns: &[(&str, i32)],
+                     numeric: std::ops::RangeInclusive<usize>,
+                     sortable: bool|
+         -> Result<HWND> {
+            let style = WINDOW_STYLE(
+                LVS_REPORT
+                    | LVS_OWNERDATA
+                    | LVS_SINGLESEL
+                    | LVS_SHOWSELALWAYS
+                    | if sortable { 0 } else { LVS_NOSORTHEADER },
+            );
+            let hwnd = child(
+                WC_LISTVIEWW,
+                title,
+                id,
+                WS_TABSTOP | style,
+                WS_EX_CLIENTEDGE,
+            )?;
+            let flags = LVS_EX_FULLROWSELECT
+                | LVS_EX_DOUBLEBUFFER
+                | LVS_EX_LABELTIP
+                | if sortable { LVS_EX_INFOTIP } else { 0 };
+            send(
+                hwnd,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                flags as usize,
+                flags as isize,
+            );
+            send(hwnd, LVM_SETUNICODEFORMAT, 1, 0);
+            for (index, &(label, width)) in columns.iter().enumerate() {
+                let mut label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+                let column = LVCOLUMNW {
+                    mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
+                    fmt: if numeric.contains(&index) || (sortable && index == CYCLES_COLUMN) {
+                        LVCFMT_RIGHT
+                    } else {
+                        LVCFMT_LEFT
+                    },
+                    cx: scale.px(width),
+                    pszText: PWSTR(label.as_mut_ptr()),
+                    iSubItem: index as i32,
+                    ..Default::default()
+                };
+                if send(hwnd, LVM_INSERTCOLUMNW, index, &raw const column as isize) < 0 {
+                    return Err(Error::new(E_FAIL, "Не удалось создать столбец таблицы."));
+                }
+            }
+            Ok(hwnd)
+        };
+        let summary = table(
+            111,
+            w!("Выбранный физический диск и отправка в сеть со всего ПК"),
+            SUMMARY_COLUMNS,
+            1..=4,
+            false,
+        )?;
+        let hourly_only = child(
+            WC_BUTTONW,
+            w!("Предупреждать о записи на диск только при превышении &1 ГБ за час"),
+            ID_HOURLY_ONLY,
+            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            WINDOW_EX_STYLE(0),
+        )?;
+        let status = child(
+            WC_EDITW,
+            w!(""),
+            112,
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
+            WS_EX_CLIENTEDGE,
+        )?;
+        let caption_text = HSTRING::from(PROCESS_CAPTION);
+        let caption = child(
+            WC_STATICW,
+            PCWSTR(caption_text.as_ptr()),
+            113,
+            WS_GROUP,
+            WINDOW_EX_STYLE(0),
+        )?;
+        let search_label = child(WC_STATICW, w!("П&оиск:"), 116, WS_GROUP, WINDOW_EX_STYLE(0))?;
+        let search = child(
+            WC_EDITW,
+            w!(""),
+            ID_SEARCH,
+            WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_EX_CLIENTEDGE,
+        )?;
+        send(
+            search,
+            EM_SETCUEBANNER,
+            1,
+            w!("PID или имя процесса").as_ptr() as isize,
+        );
+        let processes = table(
+            114,
+            w!("Общий I/O записи процессов: все назначения, не только диск"),
+            PROCESS_COLUMNS,
+            4..=8,
+            true,
+        )?;
+        if !unsafe { SetWindowSubclass(processes, Some(process_input), 1, parent.0 as usize) }
+            .as_bool()
+        {
+            return Err(Error::new(
+                E_FAIL,
+                "Не удалось включить раскрытие строк таблицы.",
+            ));
+        }
+        let note = child(
+            WC_STATICW,
+            w!(
+                "I/O записи включает все диски, сеть, каналы и устройства. «Учтено за 24 ч» — время наблюдения. «—» — нет измерения."
+            ),
+            115,
+            WINDOW_STYLE(0),
+            WINDOW_EX_STYLE(0),
+        )?;
+        send(summary, LVM_SETITEMCOUNT, display::SUMMARY_ROWS, 0);
+        let ui = Self {
+            label,
+            disks,
+            path,
+            analysis,
+            exit,
+            summary,
+            hourly_only,
+            status,
+            caption,
+            search_label,
+            search,
+            processes,
+            note,
+            _font: font,
+            scale,
+            names: RefCell::new(Vec::new()),
+            last_status: Default::default(),
+            last_caption: RefCell::new(PROCESS_CAPTION.into()),
+            process_table: Default::default(),
+        };
+        let sort = ui.process_table.borrow().sort();
+        ui.update_sort_header(None, sort);
+        Ok(ui)
+    }
+
+    pub(super) fn layout(&self, parent: HWND, scale: Scale) {
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(parent, &mut rc) }.is_err() || rc.bottom <= 0 {
+            return;
+        }
+        let x = |n| scale.px(n);
+        let width = (rc.right - 2 * x(12)).max(1);
+        let at = |hwnd, left, top, width: i32, height: i32| unsafe {
+            let _ = MoveWindow(hwnd, left, top, width.max(1), height.max(1), true);
+        };
+        let exit_x = rc.right - x(12 + 82);
+        let analysis_x = exit_x - x(8 + 112);
+        let path_x = analysis_x - x(8 + 128);
+        at(self.label, x(12), x(15), x(118), x(22));
+        at(self.disks, x(132), x(10), path_x - x(140), x(250));
+        at(self.path, path_x, x(8), x(128), x(28));
+        at(self.analysis, analysis_x, x(8), x(112), x(28));
+        at(self.exit, exit_x, x(8), x(82), x(28));
+
+        // Use the actual header and row heights; system fonts can be larger than the default.
+        let header = HWND(send(self.summary, LVM_GETHEADER, 0, 0) as *mut _);
+        let mut hdr = RECT::default();
+        let mut row = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(header, &mut hdr);
+        }
+        send(self.summary, LVM_GETITEMRECT, 0, &raw mut row as isize);
+        let columns: i32 = (0..SUMMARY_COLUMNS.len())
+            .map(|i| send(self.summary, LVM_GETCOLUMNWIDTH, i, 0) as i32)
+            .sum();
+        let scrollbar = if columns + x(5) > width {
+            unsafe { GetSystemMetrics(SM_CYHSCROLL) }
+        } else {
+            0
+        };
+        let summary_height =
+            (hdr.bottom - hdr.top + display::SUMMARY_ROWS as i32 * (row.bottom - row.top) + x(9))
+                .max(x(94))
+                + scrollbar;
+        let check_y = x(44) + summary_height + x(4);
+        let status_y = check_y + x(24);
+        let caption_y = status_y + x(76 + 9);
+        let table_y = caption_y + x(30);
+        let foot_y = rc.bottom - x(43);
+        at(self.summary, x(12), x(44), width, summary_height);
+        at(self.hourly_only, x(12), check_y, width, x(20));
+        at(self.status, x(12), status_y, width, x(76));
+        let search_width = (width / 3).clamp(x(180), x(288));
+        let search_x = rc.right - x(12) - search_width;
+        at(
+            self.caption,
+            x(12),
+            caption_y + x(3),
+            search_x - x(80),
+            x(21),
+        );
+        at(
+            self.search_label,
+            search_x - x(52),
+            caption_y + x(3),
+            x(50),
+            x(21),
+        );
+        at(self.search, search_x, caption_y - x(1), search_width, x(24));
+        at(
+            self.processes,
+            x(12),
+            table_y,
+            width,
+            foot_y - table_y - x(6),
+        );
+        at(self.note, x(12), foot_y, width, x(38));
+    }
+
+    pub(super) fn selected_disk(&self) -> Option<String> {
+        let index = send(self.disks, CB_GETCURSEL, 0, 0);
+        self.names.borrow().get(index as usize).cloned()
+    }
+
+    pub(super) fn hourly_only(&self) -> bool {
+        send(self.hourly_only, BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize
+    }
+
+    pub(super) fn set_hourly_only(&self, enabled: bool) {
+        let state = if enabled { BST_CHECKED } else { BST_UNCHECKED };
+        send(self.hourly_only, BM_SETCHECK, state.0 as usize, 0);
+    }
+
+    fn selected_row(&self) -> usize {
+        send(
+            self.processes,
+            LVM_GETNEXTITEM,
+            usize::MAX,
+            LVNI_SELECTED as isize,
+        ) as usize
+    }
+
+    pub(super) fn selected_pid(&self) -> Option<u32> {
+        let index = self.selected_row();
+        self.process_table
+            .borrow()
+            .row(index)
+            .filter(|row| row.live)
+            .map(|row| row.pid)
+    }
+
+    pub(super) fn selected_report(&self) -> Option<(String, bool)> {
+        let index = self.selected_row();
+        let table = self.process_table.borrow();
+        let row = table.row(index)?;
+        Some((display::io_report(table.snapshot(), row), row.live))
+    }
+
+    pub(super) fn shows(&self, s: &Arc<Snapshot>) -> bool {
+        Arc::ptr_eq(self.process_table.borrow().snapshot(), s)
+    }
+
+    pub(super) fn requests(&self) -> DetailRequests {
+        self.process_table.borrow().requests()
+    }
+
+    pub(super) fn filter_processes(&self) {
+        let mut buf = vec![0u16; unsafe { GetWindowTextLengthW(self.search) } as usize + 1];
+        let len = unsafe { GetWindowTextW(self.search, &mut buf) } as usize;
+        let text = String::from_utf16_lossy(&buf[..len]);
+        let selected = self.selected_row();
+        let (old, count, next) = {
+            let mut table = self.process_table.borrow_mut();
+            let old = table.len();
+            let next = table.set_filter(&text, selected);
+            (old, table.len(), next)
+        };
+        self.apply_process_items(old, count, selected, next);
+        if count > 0 {
+            send(self.processes, LVM_ENSUREVISIBLE, next.unwrap_or(0), 0);
+        }
+    }
+
+    pub(super) fn restart_details(&self) {
+        let selected = self.selected_row();
+        let (old_count, count, next) = {
+            let mut table = self.process_table.borrow_mut();
+            let old = table.len();
+            let next = table.restart_details(selected);
+            (old, table.len(), next)
+        };
+        self.apply_process_items(old_count, count, selected, next);
+    }
+
+    pub(super) fn disclose(&self, clicked: Option<usize>, action: Disclosure) -> bool {
+        let selected = self.selected_row();
+        let (old_count, count, next) = {
+            let mut table = self.process_table.borrow_mut();
+            let old = table.len();
+            let Some(next) = table.disclose(clicked.unwrap_or(selected), action) else {
+                return false;
+            };
+            (old, table.len(), next)
+        };
+        self.apply_process_items(old_count, count, selected, Some(next));
+        if action != Disclosure::Close
+            && self.process_table.borrow().detail_text(next + 1).is_some()
+        {
+            send(self.processes, LVM_ENSUREVISIBLE, next + 1, 0);
+        }
+        send(self.processes, LVM_ENSUREVISIBLE, next, 0);
+        true
+    }
+
+    pub(super) fn sort_processes(&self, click: &NMLISTVIEW) -> bool {
+        let column = click.iSubItem as usize;
+        if click.hdr.hwndFrom != self.processes || column >= PROCESS_COLUMNS.len() {
+            return false;
+        }
+        let (snapshot, previous) = {
+            let table = self.process_table.borrow();
+            (table.snapshot().clone(), table.sort())
+        };
+        let next = previous.clicked(column);
+        self.update_processes(snapshot, next);
+        self.update_sort_header(Some(previous), next);
+        send(self.processes, LVM_ENSUREVISIBLE, 0, 0);
+        column == CYCLES_COLUMN && previous.column != CYCLES_COLUMN
+    }
+
+    pub(super) fn cycle_keys(&self) -> Option<Vec<ProcessKey>> {
+        let table = self.process_table.borrow();
+        (table.sort().column == CYCLES_COLUMN).then(|| {
+            table
+                .snapshot()
+                .processes
+                .iter()
+                .filter(|r| r.live)
+                .map(|r| r.key())
+                .collect()
+        })
+    }
+
+    fn update_sort_header(&self, previous: Option<ProcessSort>, sort: ProcessSort) {
+        let header = HWND(send(self.processes, LVM_GETHEADER, 0, 0) as *mut _);
+        let set_arrow = |column, arrow| {
+            let mut item = HDITEMW {
+                mask: HDI_FORMAT,
+                ..Default::default()
+            };
+            if send(header, HDM_GETITEMW, column, &raw mut item as isize) != 0 {
+                item.fmt.0 = (item.fmt.0 & !(HDF_SORTUP.0 | HDF_SORTDOWN.0)) | arrow;
+                send(header, HDM_SETITEMW, column, &raw const item as isize);
+            }
+        };
+        if let Some(previous) = previous
+            && previous.column != sort.column
+        {
+            set_arrow(previous.column, 0);
+        }
+        let arrow = if sort.descending {
+            HDF_SORTDOWN
+        } else {
+            HDF_SORTUP
+        };
+        set_arrow(sort.column, arrow.0);
+    }
+
+    pub(super) fn update_status(&self, s: &Snapshot, tray_available: bool) {
+        let text = display::status(s, tray_available);
+        if *self.last_status.borrow() == text {
+            return;
+        }
+        self.last_status.replace(text.clone());
+        let line = send(self.status, EM_GETFIRSTVISIBLELINE, 0, 0);
+        unsafe {
+            let _ = SetWindowTextW(self.status, &HSTRING::from(text));
+        }
+        if line > 0 {
+            send(self.status, EM_LINESCROLL, 0, line);
+        }
+    }
+
+    pub(super) fn render(&self, s: Arc<Snapshot>, tray_available: bool) {
+        self.update_status(&s, tray_available);
+        let names_changed = *self.names.borrow() != s.disks;
+        let (sort, disk_changed) = {
+            let table = self.process_table.borrow();
+            (table.sort(), table.snapshot().selected != s.selected)
+        };
+        if names_changed {
+            send(self.disks, CB_RESETCONTENT, 0, 0);
+            let mut names = Vec::with_capacity(s.disks.len());
+            for disk in &s.disks {
+                let text = HSTRING::from(disk);
+                if send(self.disks, CB_ADDSTRING, 0, text.as_ptr() as isize) >= 0 {
+                    names.push(disk.clone());
+                }
+            }
+            self.names.replace(names);
+        }
+        if names_changed || disk_changed {
+            let selected = self
+                .names
+                .borrow()
+                .iter()
+                .position(|name| Some(name) == s.selected.as_ref());
+            send(self.disks, CB_SETCURSEL, selected.unwrap_or(usize::MAX), 0);
+        }
+
+        self.update_processes(s, sort);
+        unsafe {
+            let _ = InvalidateRect(Some(self.summary), None, false);
+        }
+    }
+
+    fn update_processes(&self, s: Arc<Snapshot>, sort: ProcessSort) {
+        let selected = self.selected_row();
+        let (old_count, count, next_selection) = {
+            let mut table = self.process_table.borrow_mut();
+            let old_count = table.len();
+            let next = table.update(s, sort, selected);
+            (old_count, table.len(), next)
+        };
+        self.apply_process_items(old_count, count, selected, next_selection);
+    }
+
+    fn apply_process_items(
+        &self,
+        old_count: usize,
+        count: usize,
+        selected: usize,
+        next_selection: Option<usize>,
+    ) {
+        if old_count != count {
+            send(
+                self.processes,
+                LVM_SETITEMCOUNT,
+                count,
+                (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as isize,
+            );
+        }
+
+        let caption = {
+            let table = self.process_table.borrow();
+            let prefix = match table.filtered_count() {
+                Some(0) => "Совпадений нет".into(),
+                Some(n) => format!("Процессы: {n}"),
+                None => "Процессы".into(),
+            };
+            if table.sort().column == CYCLES_COLUMN {
+                match &table.snapshot().cycle_snapshot {
+                    Some(s) => format!(
+                        "{prefix}   ·   Циклы: снимок {} назад   ·   F5 — обновить",
+                        display::snapshot_age(s.at)
+                    ),
+                    None => format!("{prefix}   ·   Получение снимка циклов…"),
+                }
+            } else if table.filtered_count().is_none() {
+                PROCESS_CAPTION.into()
+            } else {
+                format!("{prefix}   ·   ▸ подробности")
+            }
+        };
+        if *self.last_caption.borrow() != caption {
+            self.last_caption.replace(caption.clone());
+            unsafe {
+                let _ = SetWindowTextW(self.caption, &HSTRING::from(caption));
+            }
+        }
+
+        let actual_selection = if old_count != count {
+            self.selected_row()
+        } else {
+            selected
+        };
+        if next_selection.unwrap_or(usize::MAX) != actual_selection {
+            let mask = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+            let mut state = LVITEMW {
+                stateMask: mask,
+                ..Default::default()
+            };
+            if actual_selection != usize::MAX {
+                send(
+                    self.processes,
+                    LVM_SETITEMSTATE,
+                    actual_selection,
+                    &raw mut state as isize,
+                );
+            }
+            if let Some(index) = next_selection {
+                state.state = mask;
+                send(
+                    self.processes,
+                    LVM_SETITEMSTATE,
+                    index,
+                    &raw mut state as isize,
+                );
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.processes), None, false);
+        }
+    }
+
+    // Keep native selection and accessible text; paint only details and the selected item.
+    pub(super) fn draw_process_item(&self, draw: &NMCUSTOMDRAW) -> u32 {
+        if draw.dwDrawStage == CDDS_PREPAINT {
+            return CDRF_NOTIFYITEMDRAW;
+        }
+        if draw.dwDrawStage != CDDS_ITEMPREPAINT {
+            return CDRF_DODEFAULT;
+        }
+        let index = draw.dwItemSpec;
+        let table = self.process_table.borrow();
+        let detail = table.detail_text(index);
+        let selected = draw.uItemState.contains(CDIS_SELECTED);
+        if detail.is_none() && !selected {
+            return CDRF_DODEFAULT;
+        }
+        let (bg, fg) = if detail.is_some() {
+            (COLOR_BTNFACE, COLOR_BTNTEXT)
+        } else {
+            (COLOR_WINDOW, COLOR_WINDOWTEXT)
+        };
+        unsafe {
+            let mut rect = RECT::default();
+            if GetClientRect(self.processes, &mut rect).is_err() {
+                return CDRF_DODEFAULT;
+            }
+            rect.top = draw.rc.top;
+            rect.bottom = draw.rc.bottom;
+            let dc = draw.hdc;
+            let saved = SaveDC(dc);
+            if saved == 0 {
+                return CDRF_DODEFAULT;
+            }
+            FillRect(dc, &rect, GetSysColorBrush(bg));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(GetSysColor(fg)));
+            let draw_text = |text: &str, mut area: RECT, align| {
+                DrawTextW(
+                    dc,
+                    &mut text.encode_utf16().collect::<Vec<_>>(),
+                    &mut area,
+                    align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            };
+            if let Some(text) = detail {
+                draw_text(
+                    text,
+                    RECT {
+                        left: self.scale.px(26),
+                        right: rect.right - self.scale.px(6),
+                        ..rect
+                    },
+                    DT_LEFT,
+                );
+            } else {
+                let mut left = draw.rc.left;
+                for column in 0..PROCESS_COLUMNS.len() {
+                    let right = left + send(self.processes, LVM_GETCOLUMNWIDTH, column, 0) as i32;
+                    if right > 0 && left < rect.right {
+                        draw_text(
+                            &table.cell(index, column as i32),
+                            RECT {
+                                left: left + self.scale.px(6),
+                                right: right - self.scale.px(6),
+                                ..rect
+                            },
+                            if matches!(column, CYCLES_COLUMN | 4..=8) {
+                                DT_RIGHT
+                            } else {
+                                DT_LEFT
+                            },
+                        );
+                    }
+                    left = right;
+                }
+            }
+            let left = if detail.is_some() {
+                self.scale.px(14)
+            } else {
+                0
+            };
+            let guide = RECT {
+                left,
+                right: left + self.scale.px(if selected { 3 } else { 1 }).max(1),
+                ..rect
+            };
+            FillRect(
+                dc,
+                &guide,
+                GetSysColorBrush(if selected {
+                    COLOR_HIGHLIGHT
+                } else {
+                    COLOR_3DSHADOW
+                }),
+            );
+            if draw.uItemState.contains(CDIS_FOCUS) {
+                let _ = DrawFocusRect(dc, &rect);
+            }
+            let _ = RestoreDC(dc, saved);
+        }
+        CDRF_SKIPDEFAULT
+    }
+
+    pub(super) unsafe fn detail_tip(&self, info: &mut NMLVGETINFOTIPW) {
+        if !info.pszText.is_null()
+            && info.cchTextMax > 0
+            && let Some(text) = self.process_table.borrow().detail_text(info.iItem as usize)
+        {
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(info.pszText.0, info.cchTextMax as usize) };
+            display::write_wide(dst, text);
+        }
+    }
+    // The list control owns this synchronous notification and its output buffer.
+    pub(super) unsafe fn provide_text(&self, info: &mut NMLVDISPINFOW) {
+        let i = &info.item;
+        if !i.mask.contains(LVIF_TEXT) || i.pszText.is_null() || i.cchTextMax <= 0 {
+            return;
+        }
+        let table = self.process_table.borrow();
+        let n = i.iItem as usize;
+        let text = if info.hdr.hwndFrom == self.summary {
+            display::summary_cell(table.snapshot(), n, i.iSubItem)
+        } else if info.hdr.hwndFrom == self.processes {
+            table.cell(n, i.iSubItem)
+        } else {
+            return;
+        };
+        let buffer = unsafe { std::slice::from_raw_parts_mut(i.pszText.0, i.cchTextMax as usize) };
+        display::write_wide(buffer, &text);
+    }
+}
