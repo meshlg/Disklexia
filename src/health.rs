@@ -1,5 +1,5 @@
 use crate::history::{MAX_GAP, MIN};
-use crate::types::ObserverRaw;
+use crate::types::{ObserverMetrics, ObserverRaw};
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -25,7 +25,7 @@ impl Health {
         *self = Self::default();
     }
 
-    pub fn observe(&mut self, now: u64, raw: ObserverRaw) -> (String, bool) {
+    pub fn observe(&mut self, now: u64, raw: ObserverRaw) -> ObserverMetrics {
         if self
             .previous
             .is_some_and(|(t, _, _)| now <= t || now - t > MAX_GAP)
@@ -73,40 +73,15 @@ impl Health {
             self.minutes.clear();
             self.growing = false;
         }
-        let mut issues = Vec::new();
-        if cpu_high {
-            issues.push("высокий CPU");
+        ObserverMetrics {
+            cpu_percent: cpu,
+            private_bytes: raw.private_bytes,
+            write_bytes: raw.write_bytes,
+            high_cpu: cpu_high,
+            high_ram: ram_high,
+            growing_ram: self.growing,
+            recent_writes: self.io_until.is_some_and(|end| now < end),
         }
-        if ram_high {
-            issues.push("превышен бюджет RAM");
-        }
-        if self.growing {
-            issues.push("растёт RAM");
-        }
-        let status = if issues.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", issues.join("; "))
-        };
-        let cpu = cpu.map_or_else(|| "—".into(), |n| format!("{n:.2}%"));
-        let memory = raw.private_bytes.map_or_else(
-            || "—".into(),
-            |n| format!("{:.1} МиБ", n as f64 / MIB as f64),
-        );
-        let io = raw
-            .write_bytes
-            .map_or_else(|| "—".into(), |n| format!("{n} Б"));
-        let io_note = if self.io_until.is_some_and(|end| now < end) {
-            " (счётчик рос за последнюю минуту)"
-        } else {
-            ""
-        };
-        (
-            format!(
-                "CPU {cpu} · Private Bytes {memory}{status} · Общий I/O записи с запуска: {io}{io_note}"
-            ),
-            !issues.is_empty(),
-        )
     }
 }
 
@@ -118,17 +93,15 @@ mod tests {
         let mut health = Health::default();
         for now in (0..=15 * MIN).step_by(2000) {
             let mib = 40 + (now / MIN).saturating_sub(10) * 4;
-            let (message, flag) = health.observe(
+            let metrics = health.observe(
                 now,
                 ObserverRaw {
                     private_bytes: Some(mib << 20),
                     ..Default::default()
                 },
             );
-            assert_eq!(flag, now == 15 * MIN, "{message}");
-            if flag {
-                assert!(message.contains("растёт RAM"));
-            }
+            assert_eq!(metrics.alert(), now == 15 * MIN);
+            assert_eq!(metrics.growing_ram, metrics.alert());
         }
     }
 
@@ -142,11 +115,11 @@ mod tests {
             write_bytes: Some(io),
         };
         for n in 0..=31 {
-            let (s, alert) = health.observe(n * 2000, input(n * 400_000, 0));
-            assert_eq!(alert, n >= 31, "{s}");
+            let metrics = health.observe(n * 2000, input(n * 400_000, 0));
+            assert_eq!(metrics.alert(), n >= 31, "{metrics:?}");
         }
-        let (s, flag) = health.observe(64_000, input(31 * 400_000, 12));
-        assert!(!flag && s.contains("счётчик рос") && !s.contains("высокий CPU"));
-        assert!(!health.observe(200_000, input(31 * 400_000, 12)).1);
+        let metrics = health.observe(64_000, input(31 * 400_000, 12));
+        assert!(!metrics.alert() && metrics.recent_writes && !metrics.high_cpu);
+        assert!(!health.observe(200_000, input(31 * 400_000, 12)).alert());
     }
 }

@@ -27,12 +27,12 @@ use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExe
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
+use crate::i18n::{Language, tr};
 use crate::types::{Command, DetailRequests, Shared, Snapshot};
 use controls::Controls;
 use display::Disclosure;
 
 const CLASS: PCWSTR = w!("Disklexia.MainWindow");
-const TITLE: PCWSTR = w!("Disklexia — наблюдатель диска");
 const SNAPSHOT_READY: u32 = WM_APP + 1;
 const TRAY_MESSAGE: u32 = WM_APP + 2;
 const DISCLOSE_PROCESS: u32 = WM_APP + 3;
@@ -42,8 +42,27 @@ const ID_PATH: usize = 104;
 const ID_ANALYSIS: usize = 105;
 const ID_HOURLY_ONLY: usize = 106;
 const ID_SEARCH: usize = 107;
+const ID_LANGUAGE: usize = 108;
 const REFRESH_TIMER: usize = 1;
 const FRAME_INTERVAL: Duration = Duration::from_secs(1);
+
+pub(super) fn message_box(
+    hwnd: Option<HWND>,
+    lang: Language,
+    text: &str,
+    title: &str,
+    flags: MESSAGEBOX_STYLE,
+) -> MESSAGEBOX_RESULT {
+    unsafe {
+        MessageBoxExW(
+            hwnd,
+            &HSTRING::from(text),
+            &HSTRING::from(title),
+            flags,
+            lang.windows_id(),
+        )
+    }
+}
 
 pub fn notify(hwnd: isize) {
     unsafe {
@@ -99,14 +118,14 @@ impl App {
         if let Some(keys) = ui.cycle_keys()
             && self.commands.send(Command::CaptureCycles(keys)).is_err()
         {
-            unsafe {
-                let _ = MessageBoxW(
-                    Some(hwnd),
-                    w!("Сбор остановлен. Снимок циклов не обновлён."),
-                    TITLE,
-                    MB_OK | MB_ICONERROR,
-                );
-            }
+            let lang = ui.language();
+            message_box(
+                Some(hwnd),
+                lang,
+                tr!(lang, cycles_stopped),
+                tr!(lang, title),
+                MB_OK | MB_ICONERROR,
+            );
         }
     }
 
@@ -163,14 +182,14 @@ impl App {
         }
         self.watched.replace(next.clone());
         if self.commands.send(Command::WatchProcesses(next)).is_err() && visible {
-            unsafe {
-                let _ = MessageBoxW(
-                    Some(hwnd),
-                    w!("Сбор остановлен. Новые подробности недоступны."),
-                    TITLE,
-                    MB_OK | MB_ICONERROR,
-                );
-            }
+            let lang = ui.language();
+            message_box(
+                Some(hwnd),
+                lang,
+                tr!(lang, details_stopped),
+                tr!(lang, title),
+                MB_OK | MB_ICONERROR,
+            );
         }
     }
 
@@ -179,11 +198,14 @@ impl App {
     }
 
     fn update(&self, hwnd: HWND, force_tray: bool, immediate_frame: bool) {
-        if self.controls.get().is_none() || self.quitting.get() {
+        let Some(ui) = self.controls.get() else {
+            return;
+        };
+        if self.quitting.get() {
             return;
         }
         let s = self.shared.take();
-        let usable = self.tray.sync(hwnd, &s, force_tray);
+        let usable = self.tray.sync(hwnd, ui.language(), &s, force_tray);
         let reveal = !usable && !unsafe { IsWindowVisible(hwnd) }.as_bool();
         if reveal {
             self.reveal(hwnd);
@@ -212,9 +234,12 @@ impl App {
     }
 
     fn close_to_tray(&self, hwnd: HWND) {
+        let Some(ui) = self.controls.get() else {
+            return;
+        };
         let s = self.shared.take();
         // Reconfirm the icon before hiding, even if Explorer died between broadcasts.
-        if self.tray.sync(hwnd, &s, true) {
+        if self.tray.sync(hwnd, ui.language(), &s, true) {
             self.pause_frames(hwnd);
             self.sync_details(hwnd, false);
             unsafe {
@@ -227,39 +252,32 @@ impl App {
     }
 
     fn show_path(&self, hwnd: HWND, ui: &Controls) {
+        let lang = ui.language();
         let text = match ui.selected_pid() {
-            None => "Выберите активную строку в таблице процессов.".to_owned(),
+            None => tr!(lang, select_live).to_owned(),
             Some(pid) => match path::current_image(pid) {
-                Ok(path) => format!(
-                    "Путь текущего процесса с PID {pid}:\n\n{path}\n\nНомер PID может быть использован повторно. Путь относится к моменту запроса, а не к истории строки."
-                ),
-                Err(e) => format!(
-                    "Путь текущего PID {pid} недоступен. Возможно, процесс завершён или доступ ограничен.\n\n{e}"
-                ),
+                Ok(path) => tr!(lang, path_result, pid, path),
+                Err(e) => tr!(lang, path_error, pid, e),
             },
         };
-        unsafe {
-            let _ = MessageBoxW(
-                Some(hwnd),
-                &HSTRING::from(text),
-                w!("Disklexia — путь по текущему PID"),
-                MB_OK | MB_ICONINFORMATION,
-            );
-        }
+        message_box(
+            Some(hwnd),
+            lang,
+            &text,
+            tr!(lang, path_title),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
 }
 
-fn open_resource_monitor(hwnd: HWND) -> Result<()> {
+fn open_resource_monitor(hwnd: HWND, lang: Language) -> Result<()> {
     let mut dir = [0u16; 32768];
     let len = unsafe { GetSystemDirectoryW(Some(&mut dir)) } as usize;
     if len == 0 {
         return Err(Error::from_thread());
     }
     if len >= dir.len() {
-        return Err(Error::new(
-            E_FAIL,
-            "Слишком длинный путь системного каталога.",
-        ));
+        return Err(Error::new(E_FAIL, tr!(lang, directory_too_long)));
     }
     let path =
         std::path::PathBuf::from(std::ffi::OsString::from_wide(&dir[..len])).join("resmon.exe");
@@ -276,31 +294,27 @@ fn open_resource_monitor(hwnd: HWND) -> Result<()> {
 }
 
 fn show_analysis(hwnd: HWND, ui: &Controls) {
-    let (mut text, live) = ui.selected_report().unwrap_or_else(|| {
-        (
-            "Выберите строку процесса для разбора I/O записи.".into(),
-            false,
-        )
-    });
-    let title = w!("Disklexia — разбор I/O");
+    let lang = ui.language();
+    let (mut text, live) = ui
+        .selected_report()
+        .unwrap_or_else(|| (tr!(lang, select_analysis).into(), false));
+    let title = tr!(lang, analysis_title);
     let buttons = if live {
-        text.push_str("\n\nОткрыть «Монитор ресурсов» Windows?");
+        text.push_str(tr!(lang, open_resmon));
         MB_YESNO | MB_DEFBUTTON2
     } else {
         MB_OK
     };
-    unsafe {
-        if MessageBoxW(
+    if message_box(Some(hwnd), lang, &text, title, buttons | MB_ICONINFORMATION) == IDYES
+        && let Err(error) = open_resource_monitor(hwnd, lang)
+    {
+        message_box(
             Some(hwnd),
-            &HSTRING::from(text),
+            lang,
+            &tr!(lang, resmon_failed, error),
             title,
-            buttons | MB_ICONINFORMATION,
-        ) == IDYES
-            && let Err(error) = open_resource_monitor(hwnd)
-        {
-            let message = HSTRING::from(format!("Не удалось открыть «Монитор ресурсов»: {error}"));
-            let _ = MessageBoxW(Some(hwnd), &message, title, MB_OK | MB_ICONERROR);
-        }
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 
@@ -399,8 +413,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 return LRESULT(1);
             }
             TRAY_MESSAGE => {
+                let Some(ui) = app.controls.get() else {
+                    return LRESULT(0);
+                };
                 let action = match app.tray.action(w, l) {
-                    Some(tray::Action::Menu(p)) => match tray::menu(hwnd, p) {
+                    Some(tray::Action::Menu(p)) => match tray::menu(hwnd, ui.language(), p) {
                         Ok(action) => action,
                         Err(_) => Some(tray::Action::Open),
                     },
@@ -444,6 +461,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             let _ = app.commands.send(Command::SelectDisk(name));
                         }
                     }
+                    (ID_LANGUAGE, CBN_SELCHANGE) => {
+                        if let Some(ui) = app.controls.get()
+                            && let Some(choice) = ui.selected_language()
+                        {
+                            let lang = choice.resolve(Language::system());
+                            match ui.set_language(hwnd, lang, choice) {
+                                Ok(()) => app.update(hwnd, true, true),
+                                Err(e) => {
+                                    message_box(
+                                        Some(hwnd),
+                                        lang,
+                                        &e.to_string(),
+                                        tr!(lang, title),
+                                        MB_OK | MB_ICONERROR,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     (ID_HOURLY_ONLY, BN_CLICKED) => {
                         if let Some(ui) = app.controls.get() {
                             let enabled = ui.hourly_only();
@@ -453,10 +489,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                                 .is_err()
                             {
                                 ui.set_hourly_only(!enabled);
-                                let _ = MessageBoxW(
+                                let lang = ui.language();
+                                message_box(
                                     Some(hwnd),
-                                    w!("Сбор остановлен. Режим предупреждений не изменён."),
-                                    TITLE,
+                                    lang,
+                                    tr!(lang, alerts_stopped),
+                                    tr!(lang, title),
                                     MB_OK | MB_ICONERROR,
                                 );
                             }
@@ -515,7 +553,12 @@ impl Drop for Window {
     }
 }
 
-pub fn run(shared: Shared, commands: Sender<Command>, ready: impl FnOnce(isize)) -> Result<()> {
+pub fn run(
+    language: Language,
+    shared: Shared,
+    commands: Sender<Command>,
+    ready: impl FnOnce(isize),
+) -> Result<()> {
     let _stop = StopWorker(commands.clone());
     unsafe {
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
@@ -557,8 +600,8 @@ pub fn run(shared: Shared, commands: Sender<Command>, ready: impl FnOnce(isize))
             watched: Default::default(),
         });
         let mut area = RECT::default();
-        // Went with a standard window size of 1310×910 px so all the controls and tables fit on screen.
-        let (mut width, mut height) = (scale.px(1310), scale.px(910));
+        // Went with a standard window size of 1320×910 px so all the controls and tables fit on screen.
+        let (mut width, mut height) = (scale.px(1320), scale.px(910));
         if SystemParametersInfoW(
             SPI_GETWORKAREA,
             0,
@@ -573,7 +616,7 @@ pub fn run(shared: Shared, commands: Sender<Command>, ready: impl FnOnce(isize))
         let window = Window(CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            TITLE,
+            &HSTRING::from(tr!(language, title)),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -585,7 +628,7 @@ pub fn run(shared: Shared, commands: Sender<Command>, ready: impl FnOnce(isize))
             Some((&raw const *app).cast()),
         )?);
         let hwnd = window.0;
-        let ui = Controls::new(hwnd, instance, scale)?;
+        let ui = Controls::new(hwnd, instance, scale, language)?;
         ui.layout(hwnd, scale);
         let _ = app.controls.set(ui);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);

@@ -1,6 +1,9 @@
 use crate::health::Health;
 use crate::history::{DAY, MIN, Series};
-use crate::types::{DiskWriteStatus, ProcessKey, RawSample, Row, Snapshot, disk_number};
+use crate::types::{
+    DiskWriteStatus, Notice, ObserverStatus, ProcessKey, ProcessStatus, RawSample, Row, Snapshot,
+    disk_number,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -73,7 +76,7 @@ impl Engine {
         }
     }
 
-    fn observe_network(&mut self, now: u64, adapters: BTreeMap<u64, u64>, notes: &mut Vec<String>) {
+    fn observe_network(&mut self, now: u64, adapters: BTreeMap<u64, u64>, notes: &mut Vec<Notice>) {
         let previous = std::mem::replace(&mut self.last_adapters, adapters);
         if self.last_adapters.is_empty() {
             self.network_sent.reset();
@@ -94,7 +97,7 @@ impl Engine {
             .copied()
             .try_fold(0u64, u64::checked_add);
         if total.is_none() {
-            notes.push("Сеть: переполнение суммы счётчиков; отсчёт пропущен.".into());
+            notes.push(Notice::NetworkOverflow);
         }
         self.network_sent.observe(now, total);
     }
@@ -120,14 +123,11 @@ impl Engine {
                 .or_insert(Some(disk));
         }
         if missing_number {
-            notes.push("PDH: экземпляры без номера физического диска пропущены.".to_owned());
+            notes.push(Notice::MissingDiskNumber);
         }
         let duplicate_number = inventory.values().any(Option::is_none);
         if duplicate_number {
-            notes.push(
-                "PDH: несколько экземпляров с одним номером диска; их отсчёты пропущены."
-                    .to_owned(),
-            );
+            notes.push(Notice::DuplicateDiskNumber);
         }
         let disks: Vec<_> = inventory
             .values()
@@ -164,9 +164,7 @@ impl Engine {
                 || decreased(disk.write, self.last_disk_values.1)
             {
                 self.clear_disk();
-                notes.push(
-                    "Диск появился заново или счётчик сброшен; начата новая история.".to_owned(),
-                );
+                notes.push(Notice::DiskHistoryRestarted);
             }
             self.disk_absence_confirmed = false;
             self.last_disk_values = (
@@ -248,7 +246,7 @@ impl Engine {
             self.trimmed_until = now + DAY;
         }
         if now < self.trimmed_until {
-            notes.push("История завершившихся процессов неполна (лимит RAM).".into());
+            notes.push(Notice::ProcessHistoryTrimmed);
         }
         let processes = self
             .processes
@@ -257,13 +255,13 @@ impl Engine {
                 let io = p.io.totals(now);
                 let live = p.generation == self.generation;
                 let status = if p.ended {
-                    "Завершён"
+                    ProcessStatus::Ended
                 } else if !live || io.rate.is_none() {
-                    "Нет отсчёта"
+                    ProcessStatus::NoSample
                 } else if pid == 4 {
-                    "Системный процесс"
+                    ProcessStatus::System
                 } else {
-                    "Наблюдается"
+                    ProcessStatus::Observed
                 };
                 Row {
                     pid,
@@ -277,7 +275,7 @@ impl Engine {
                 }
             })
             .collect();
-        let (observer, observer_alert) = self.health.observe(now, raw.observer);
+        let observer = ObserverStatus::Measured(self.health.observe(now, raw.observer));
         Snapshot {
             sampled_at: Some(Instant::now()),
             selected: self.selected.as_ref().map(|disk| disk.label.clone()),
@@ -288,8 +286,7 @@ impl Engine {
             disk_status,
             hourly_disk_alerts_only: self.hourly_disk_alerts_only,
             observer,
-            observer_alert,
-            notes: notes.join("  "),
+            notes,
             processes,
             details: raw.details,
             cycle_snapshot: raw.cycle_snapshot,
@@ -331,7 +328,7 @@ mod tests {
                 RawSample {
                     disks: disks(0, 10, 0),
                     network_sent: adapters.iter().copied().collect(),
-                    network_error: failed.then(|| "Сеть недоступна".into()),
+                    network_error: failed.then_some(Notice::NoInterfaceTable),
                     ..Default::default()
                 },
             )
@@ -352,7 +349,7 @@ mod tests {
         let reset = tick(4000, &[(2, 1_400_000_100), (1, 5)], false);
         let swapped = tick(6000, &[(2, 1_400_000_100), (3, 900)], false);
         let failed = tick(8000, &[], true);
-        assert!(failed.notes.contains("Сеть недоступна"));
+        assert!(failed.notes.contains(&Notice::NoInterfaceTable));
         let recovered = tick(10000, &[(2, 1_500_000_100), (3, 1300)], false);
         for s in [reset, swapped, failed, recovered] {
             assert_eq!(
@@ -393,13 +390,13 @@ mod tests {
         );
         assert_eq!(unattributed_io.disk_status, DiskWriteStatus::WithinLimits);
         assert_eq!(unattributed_io.processes[0].io.hour, 16_000_000_000);
-        assert_eq!(unattributed_io.processes[0].status, "Наблюдается");
+        assert_eq!(unattributed_io.processes[0].status, ProcessStatus::Observed);
         assert_eq!(unattributed_io.disk_write.hour, 0);
         let burst = e.sample(
             4000,
             RawSample {
                 disks: disks(2_000_000_000, 1_010_000_030, 2_000_000_000),
-                process_error: Some("Недоступно".into()),
+                process_error: Some(Notice::NoProcessSamples),
                 ..Default::default()
             },
         );
@@ -480,7 +477,7 @@ mod tests {
         });
         for (visible_disks, error) in [
             (ambiguous, None),
-            (Vec::new(), Some("PDH: нет отсчётов")),
+            (Vec::new(), Some(Notice::NoDiskInstances)),
             (Vec::new(), None),
             (
                 vec![DiskRaw {
@@ -488,7 +485,7 @@ mod tests {
                     read: None,
                     write: Some(0),
                 }],
-                Some("PDH: неполные данные"),
+                Some(Notice::DiskReadWriteIncomplete),
             ),
         ] {
             let mut e = Engine::default();
@@ -498,7 +495,7 @@ mod tests {
                 4000,
                 RawSample {
                     disks: visible_disks,
-                    disk_error: error.map(str::to_owned),
+                    disk_error: error,
                     ..Default::default()
                 },
             );
@@ -543,7 +540,7 @@ mod tests {
             e.sample(
                 6000,
                 RawSample {
-                    disk_error: Some("PDH: нет отсчётов".into()),
+                    disk_error: Some(Notice::NoDiskInstances),
                     ..Default::default()
                 },
             );
@@ -576,7 +573,7 @@ mod tests {
         }
         let s = e.sample(4000, RawSample::default());
         assert_eq!(s.processes.len(), MAX_FINISHED);
-        assert!(s.notes.contains("неполна"));
+        assert!(s.notes.contains(&Notice::ProcessHistoryTrimmed));
         assert!(
             e.sample(4000 + DAY, RawSample::default())
                 .processes

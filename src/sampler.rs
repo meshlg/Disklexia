@@ -3,7 +3,7 @@ mod pdh;
 mod services;
 
 use crate::types::{
-    CycleSnapshot, DetailRequests, DiskRaw, ObserverRaw, ProcRaw, ProcessKey, RawSample,
+    CycleSnapshot, DetailRequests, DiskRaw, Notice, ObserverRaw, ProcRaw, ProcessKey, RawSample,
     disk_number,
 };
 use details::DetailSampler;
@@ -92,7 +92,7 @@ impl Sampler {
 
     pub fn sample(&mut self) -> RawSample {
         let mut sample = RawSample {
-            disk_error: self.disks.collect().base,
+            disk_error: self.disks.collect().base.map(Notice::Pdh),
             ..Default::default()
         };
         sample.disks = disk_rows(self.disks.joined(), &mut sample.disk_error);
@@ -104,7 +104,7 @@ impl Sampler {
         let handles = self.details.open_processes();
         let cycle_handles = self.pending_cycles.take().map(details::open_cycle_snapshot);
         let errors = self.processes.collect();
-        sample.process_error = errors.base;
+        sample.process_error = errors.base.map(Notice::Pdh);
         sample.processes = process_rows(
             self.processes.joined(),
             &mut self.names,
@@ -128,10 +128,7 @@ impl Sampler {
             }
         }
         sample.cycle_snapshot = self.cycle_snapshot.clone();
-        sample.service_note = self
-            .services
-            .annotate(&mut sample.processes)
-            .map(str::to_owned);
+        sample.service_note = self.services.annotate(&mut sample.processes).cloned();
         sample.observer = observer();
         if self.details.active() {
             sample.details = self.details.measure(
@@ -140,8 +137,9 @@ impl Sampler {
                 sample.observer.cpu_count,
                 errors
                     .optional
-                    .as_deref()
-                    .or(sample.process_error.as_deref()),
+                    .map(Notice::Pdh)
+                    .as_ref()
+                    .or(sample.process_error.as_ref()),
             );
         }
         sample
@@ -161,12 +159,14 @@ fn hardware_sent(rows: &[MIB_IF_ROW2]) -> BTreeMap<u64, u64> {
         .collect()
 }
 
-fn network_sent() -> Result<BTreeMap<u64, u64>, String> {
+fn network_sent() -> Result<BTreeMap<u64, u64>, Notice> {
     let mut table = std::ptr::null_mut();
     let status = unsafe { GetIfTable2(&mut table) };
-    status.ok().map_err(|e| format!("Сеть: GetIfTable2: {e}"))?;
+    status
+        .ok()
+        .map_err(|e| Notice::NetworkQuery(e.to_string()))?;
     if table.is_null() {
-        return Err("Сеть: Windows не вернула таблицу интерфейсов.".into());
+        return Err(Notice::NoInterfaceTable);
     }
     // GetIfTable2 allocates a variable-length table with NumEntries initialized rows.
     let sent = unsafe {
@@ -179,13 +179,13 @@ fn network_sent() -> Result<BTreeMap<u64, u64>, String> {
         sent
     };
     if sent.is_empty() {
-        Err("Сеть: нет физических адаптеров с доступным счётчиком отправки.".into())
+        Err(Notice::NoPhysicalAdapters)
     } else {
         Ok(sent)
     }
 }
 
-fn disk_rows(joined: Joined<'_, 2>, error: &mut Option<String>) -> Vec<DiskRaw> {
+fn disk_rows(joined: Joined<'_, 2>, error: &mut Option<Notice>) -> Vec<DiskRaw> {
     let mut rows = Vec::new();
     for (instance, ([read, write], _)) in joined {
         let name = String::from_utf16_lossy(instance);
@@ -194,12 +194,12 @@ fn disk_rows(joined: Joined<'_, 2>, error: &mut Option<String>) -> Vec<DiskRaw> 
             continue;
         }
         if read.is_none() || write.is_none() {
-            error.get_or_insert_with(|| "PDH PhysicalDisk: неполные данные чтения/записи.".into());
+            error.get_or_insert(Notice::DiskReadWriteIncomplete);
         }
         rows.push(DiskRaw { name, read, write });
     }
     if rows.is_empty() {
-        error.get_or_insert_with(|| "PDH PhysicalDisk: нет экземпляров физических дисков.".into());
+        error.get_or_insert(Notice::NoDiskInstances);
     }
     rows
 }
@@ -241,7 +241,7 @@ fn process_instance(instance: &[u16]) -> Option<(&[u16], u32)> {
 fn process_rows(
     joined: Joined<'_, 3>,
     names: &mut Names,
-    error: &mut Option<String>,
+    error: &mut Option<Notice>,
 ) -> Vec<ProcRaw> {
     let mut rows = Vec::with_capacity(joined.len());
     for (instance, ([pid, started, writes], parent)) in joined {
@@ -255,13 +255,11 @@ fn process_rows(
         let (Some(pid), Some(started), Some(writes)) =
             (pid.and_then(|v| u32::try_from(v).ok()), started, writes)
         else {
-            error.get_or_insert_with(|| "PDH Process V2: часть отсчётов недоступна.".into());
+            error.get_or_insert(Notice::ProcessSamplesIncomplete);
             continue;
         };
         if pid != suffix || started == 0 {
-            error.get_or_insert_with(|| {
-                "PDH Process V2: недостоверный идентификатор процесса.".into()
-            });
+            error.get_or_insert(Notice::InvalidProcessId);
             continue;
         }
         // FirstValue of PERF_ELAPSED_TIME is the raw start tick, NOT a duration.
@@ -276,7 +274,7 @@ fn process_rows(
     }
     names.finish_tick();
     if rows.is_empty() {
-        error.get_or_insert_with(|| "PDH Process V2: нет достоверных отсчётов.".into());
+        error.get_or_insert(Notice::NoProcessSamples);
     }
     rows
 }
@@ -288,10 +286,7 @@ fn cpu_time(process: HANDLE) -> WinResult<u64> {
     let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
     unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user)? };
     ticks(kernel).checked_add(ticks(user)).ok_or_else(|| {
-        Error::new(
-            windows::Win32::Foundation::E_FAIL,
-            "Переполнение счётчика времени ЦП.",
-        )
+        Error::from_hresult(windows::Win32::Foundation::ERROR_ARITHMETIC_OVERFLOW.to_hresult())
     })
 }
 

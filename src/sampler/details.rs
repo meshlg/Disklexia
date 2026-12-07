@@ -1,6 +1,6 @@
 use super::cpu_time;
 use crate::types::{
-    CycleSnapshot, DetailRequests, MAX_SAMPLE_GAP_MS, ProcRaw, ProcessCpu, ProcessDetails,
+    CycleSnapshot, DetailRequests, MAX_SAMPLE_GAP_MS, Notice, ProcRaw, ProcessCpu, ProcessDetails,
     ProcessKey,
 };
 use std::{
@@ -127,7 +127,7 @@ impl DetailSampler {
         mut handles: Handles,
         processes: &[ProcRaw],
         cpu_count: u32,
-        inventory_note: Option<&str>,
+        inventory_note: Option<&Notice>,
     ) -> BTreeMap<ProcessKey, ProcessDetails> {
         let previous = std::mem::take(&mut self.previous);
         let mut details = BTreeMap::new();
@@ -144,7 +144,7 @@ impl DetailSampler {
                     self.previous.insert(key, now);
                     metrics
                 })
-                .map_err(|e| format!("Счётчики ЦП недоступны: {e}"));
+                .map_err(|e| e.to_string());
             parents.insert(p.pid, key);
             details.insert(
                 key,
@@ -171,8 +171,9 @@ impl DetailSampler {
             }
         }
         let note = inventory_note
-            .or(incomplete.then_some("Не для всех процессов известен родительский PID."))
-            .map(Arc::from);
+            .cloned()
+            .or(incomplete.then_some(Notice::MissingParentPid))
+            .map(Arc::new);
         for detail in details.values_mut() {
             detail.children.sort_unstable_by_key(|child| child.0);
             detail.children_note = note.clone();

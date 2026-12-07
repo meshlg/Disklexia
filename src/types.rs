@@ -10,10 +10,30 @@ pub struct RawSample {
     pub details: BTreeMap<ProcessKey, ProcessDetails>,
     pub cycle_snapshot: Option<Arc<CycleSnapshot>>,
     pub observer: ObserverRaw,
-    pub disk_error: Option<String>,
-    pub network_error: Option<String>,
-    pub process_error: Option<String>,
-    pub service_note: Option<String>,
+    pub disk_error: Option<Notice>,
+    pub network_error: Option<Notice>,
+    pub process_error: Option<Notice>,
+    pub service_note: Option<Notice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    Pdh(String),
+    NetworkQuery(String),
+    NoInterfaceTable,
+    NoPhysicalAdapters,
+    NetworkOverflow,
+    DiskReadWriteIncomplete,
+    NoDiskInstances,
+    MissingDiskNumber,
+    DuplicateDiskNumber,
+    DiskHistoryRestarted,
+    ProcessSamplesIncomplete,
+    InvalidProcessId,
+    NoProcessSamples,
+    ProcessHistoryTrimmed,
+    ServicesUnavailable(String),
+    MissingParentPid,
 }
 
 pub struct DiskRaw {
@@ -56,7 +76,7 @@ pub struct ProcessDetails {
     pub requested_at: Instant,
     pub cpu: Result<ProcessCpu, String>,
     pub children: Vec<(ProcessKey, Arc<str>)>,
-    pub children_note: Option<Arc<str>>,
+    pub children_note: Option<Arc<Notice>>,
 }
 
 #[derive(Default)]
@@ -65,6 +85,41 @@ pub struct ObserverRaw {
     pub cpu_count: u32,
     pub private_bytes: Option<u64>,
     pub write_bytes: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct ObserverMetrics {
+    pub cpu_percent: Option<f64>,
+    pub private_bytes: Option<u64>,
+    pub write_bytes: Option<u64>,
+    pub high_cpu: bool,
+    pub high_ram: bool,
+    pub growing_ram: bool,
+    pub recent_writes: bool,
+}
+
+impl ObserverMetrics {
+    pub fn alert(&self) -> bool {
+        self.high_cpu || self.high_ram || self.growing_ram
+    }
+}
+
+#[derive(Default)]
+pub enum ObserverStatus {
+    #[default]
+    Waiting,
+    Measured(ObserverMetrics),
+    Stopped,
+}
+
+impl ObserverStatus {
+    pub fn alert(&self) -> bool {
+        match self {
+            Self::Waiting => false,
+            Self::Measured(m) => m.alert(),
+            Self::Stopped => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -78,6 +133,14 @@ pub struct Totals {
     pub covered_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessStatus {
+    Ended,
+    NoSample,
+    System,
+    Observed,
+}
+
 pub struct Row {
     pub pid: u32,
     pub started: u64,
@@ -85,7 +148,7 @@ pub struct Row {
     pub services: Option<Arc<str>>,
     pub io: Totals,
     pub io_above_baseline: bool,
-    pub status: &'static str,
+    pub status: ProcessStatus,
     pub live: bool,
 }
 
@@ -134,9 +197,8 @@ pub struct Snapshot {
     pub network_sent: Totals,
     pub disk_status: DiskWriteStatus,
     pub hourly_disk_alerts_only: bool,
-    pub observer_alert: bool,
-    pub observer: String,
-    pub notes: String,
+    pub observer: ObserverStatus,
+    pub notes: Vec<Notice>,
     pub processes: Vec<Row>,
     pub details: BTreeMap<ProcessKey, ProcessDetails>,
     pub cycle_snapshot: Option<Arc<CycleSnapshot>>,
@@ -183,14 +245,14 @@ mod tests {
         let mailbox = Shared::default();
         let offer = |msg: &str| {
             mailbox.publish(Snapshot {
-                notes: msg.into(),
+                selected: Some(msg.into()),
                 ..Default::default()
             })
         };
         assert!(offer("first"));
         assert!(!offer("second"));
         assert!(!offer("latest"));
-        assert_eq!(mailbox.take().notes, "latest");
+        assert_eq!(mailbox.take().selected.as_deref(), Some("latest"));
         assert!(offer("next tick"));
     }
 }

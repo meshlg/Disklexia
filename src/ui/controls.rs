@@ -12,12 +12,13 @@ use windows::Win32::UI::{
     Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
     WindowsAndMessaging::*,
 };
-use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
+use windows::core::{Error, HSTRING, PWSTR, Result, w};
 
 use super::{
-    DISCLOSE_PROCESS, ID_ANALYSIS, ID_DISKS, ID_EXIT, ID_HOURLY_ONLY, ID_PATH, ID_SEARCH, Scale,
-    display,
+    DISCLOSE_PROCESS, ID_ANALYSIS, ID_DISKS, ID_EXIT, ID_HOURLY_ONLY, ID_LANGUAGE, ID_PATH,
+    ID_SEARCH, Scale, display,
 };
+use crate::i18n::{Language, LanguageChoice, tr};
 use crate::types::{DetailRequests, ProcessKey, Snapshot};
 use display::{CYCLES_COLUMN, Disclosure, ProcessSort, ProcessTable};
 
@@ -105,26 +106,8 @@ impl Drop for Font {
     }
 }
 
-const SUMMARY_COLUMNS: &[(&str, i32)] = &[
-    ("Показатель", 148),
-    ("Скорость", 104),
-    ("За 10 мин", 146),
-    ("За час", 146),
-    ("За 24 ч", 146),
-];
-const PROCESS_COLUMNS: &[(&str, i32)] = &[
-    ("PID", 80),
-    ("Процесс", 136),
-    ("Циклы ЦП", 150),
-    ("Службы", 114),
-    ("I/O сейчас", 96),
-    ("I/O за 10 мин", 146),
-    ("I/O за час", 146),
-    ("I/O за 24 ч", 146),
-    ("Учтено за 24 ч", 98),
-    ("Состояние процесса", 135),
-];
-const PROCESS_CAPTION: &str = "Процессы   ·   ▸ подробности   ·   → / ←";
+const SUMMARY_WIDTHS: [i32; 5] = [148, 104, 146, 146, 146];
+const PROCESS_WIDTHS: [i32; 10] = [80, 136, 150, 114, 96, 146, 146, 146, 110, 135];
 
 pub(super) struct Controls {
     label: HWND,
@@ -134,6 +117,8 @@ pub(super) struct Controls {
     exit: HWND,
     summary: HWND,
     hourly_only: HWND,
+    language_label: HWND,
+    language_box: HWND,
     status: HWND,
     caption: HWND,
     search_label: HWND,
@@ -149,14 +134,19 @@ pub(super) struct Controls {
 }
 
 impl Controls {
-    pub(super) fn new(parent: HWND, instance: HINSTANCE, scale: Scale) -> Result<Self> {
+    pub(super) fn new(
+        parent: HWND,
+        instance: HINSTANCE,
+        scale: Scale,
+        lang: Language,
+    ) -> Result<Self> {
         let font = Font::system();
-        let child = |class, text, id, style, ex| -> Result<HWND> {
+        let child = |class, id, style, ex| -> Result<HWND> {
             let hwnd = unsafe {
                 CreateWindowExW(
                     ex,
                     class,
-                    text,
+                    w!(""),
                     WS_CHILD | WS_VISIBLE | style,
                     0,
                     0,
@@ -171,44 +161,19 @@ impl Controls {
             send(hwnd, WM_SETFONT, font.handle.0 as usize, 0);
             Ok(hwnd)
         };
-        let label = child(
-            WC_STATICW,
-            w!("Физический &диск:"),
-            110usize,
-            WS_GROUP,
-            WINDOW_EX_STYLE(0),
-        )?;
+        let label = child(WC_STATICW, 110usize, WS_GROUP, WINDOW_EX_STYLE(0))?;
         let disks = child(
             WC_COMBOBOXW,
-            w!(""),
             ID_DISKS,
             WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
             WINDOW_EX_STYLE(0),
         )?;
-        let path = child(
-            WC_BUTTONW,
-            w!("&Путь по PID…"),
-            ID_PATH,
-            WS_TABSTOP,
-            WINDOW_EX_STYLE(0),
-        )?;
-        let analysis = child(
-            WC_BUTTONW,
-            w!("&Разбор I/O…"),
-            ID_ANALYSIS,
-            WS_TABSTOP,
-            WINDOW_EX_STYLE(0),
-        )?;
-        let exit = child(
-            WC_BUTTONW,
-            w!("В&ыход"),
-            ID_EXIT,
-            WS_TABSTOP,
-            WINDOW_EX_STYLE(0),
-        )?;
+        let path = child(WC_BUTTONW, ID_PATH, WS_TABSTOP, WINDOW_EX_STYLE(0))?;
+        let analysis = child(WC_BUTTONW, ID_ANALYSIS, WS_TABSTOP, WINDOW_EX_STYLE(0))?;
+        let exit = child(WC_BUTTONW, ID_EXIT, WS_TABSTOP, WINDOW_EX_STYLE(0))?;
         let table = |id,
-                     title,
-                     columns: &[(&str, i32)],
+                     widths: &[i32],
+                     labels: &[&str],
                      numeric: std::ops::RangeInclusive<usize>,
                      sortable: bool|
          -> Result<HWND> {
@@ -219,13 +184,7 @@ impl Controls {
                     | LVS_SHOWSELALWAYS
                     | if sortable { 0 } else { LVS_NOSORTHEADER },
             );
-            let hwnd = child(
-                WC_LISTVIEWW,
-                title,
-                id,
-                WS_TABSTOP | style,
-                WS_EX_CLIENTEDGE,
-            )?;
+            let hwnd = child(WC_LISTVIEWW, id, WS_TABSTOP | style, WS_EX_CLIENTEDGE)?;
             let flags = LVS_EX_FULLROWSELECT
                 | LVS_EX_DOUBLEBUFFER
                 | LVS_EX_LABELTIP
@@ -237,93 +196,74 @@ impl Controls {
                 flags as isize,
             );
             send(hwnd, LVM_SETUNICODEFORMAT, 1, 0);
-            for (index, &(label, width)) in columns.iter().enumerate() {
-                let mut label: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+            // Text at insertion gives the native header HDF_STRING; a later rename alone does not.
+            for (index, (&width, &label)) in widths.iter().zip(labels).enumerate() {
+                let mut wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
                 let column = LVCOLUMNW {
-                    mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
+                    mask: LVCF_FMT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_TEXT,
                     fmt: if numeric.contains(&index) || (sortable && index == CYCLES_COLUMN) {
                         LVCFMT_RIGHT
                     } else {
                         LVCFMT_LEFT
                     },
                     cx: scale.px(width),
-                    pszText: PWSTR(label.as_mut_ptr()),
+                    pszText: PWSTR(wide.as_mut_ptr()),
                     iSubItem: index as i32,
                     ..Default::default()
                 };
                 if send(hwnd, LVM_INSERTCOLUMNW, index, &raw const column as isize) < 0 {
-                    return Err(Error::new(E_FAIL, "Не удалось создать столбец таблицы."));
+                    return Err(Error::new(E_FAIL, tr!(lang, column_failed)));
                 }
             }
             Ok(hwnd)
         };
         let summary = table(
             111,
-            w!("Выбранный физический диск и отправка в сеть со всего ПК"),
-            SUMMARY_COLUMNS,
+            &SUMMARY_WIDTHS,
+            &tr!(lang, summary_columns),
             1..=4,
             false,
         )?;
         let hourly_only = child(
             WC_BUTTONW,
-            w!("Предупреждать о записи на диск только при превышении &1 ГБ за час"),
             ID_HOURLY_ONLY,
             WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
             WINDOW_EX_STYLE(0),
         )?;
+        let language_label = child(WC_STATICW, 117, WS_GROUP, WINDOW_EX_STYLE(0))?;
+        let language_box = child(
+            WC_COMBOBOXW,
+            ID_LANGUAGE,
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+            WINDOW_EX_STYLE(0),
+        )?;
         let status = child(
             WC_EDITW,
-            w!(""),
             112,
             WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY) as u32),
             WS_EX_CLIENTEDGE,
         )?;
-        let caption_text = HSTRING::from(PROCESS_CAPTION);
-        let caption = child(
-            WC_STATICW,
-            PCWSTR(caption_text.as_ptr()),
-            113,
-            WS_GROUP,
-            WINDOW_EX_STYLE(0),
-        )?;
-        let search_label = child(WC_STATICW, w!("П&оиск:"), 116, WS_GROUP, WINDOW_EX_STYLE(0))?;
+        let caption = child(WC_STATICW, 113, WS_GROUP, WINDOW_EX_STYLE(0))?;
+        let search_label = child(WC_STATICW, 116, WS_GROUP, WINDOW_EX_STYLE(0))?;
         let search = child(
             WC_EDITW,
-            w!(""),
             ID_SEARCH,
             WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             WS_EX_CLIENTEDGE,
         )?;
-        send(
-            search,
-            EM_SETCUEBANNER,
-            1,
-            w!("PID или имя процесса").as_ptr() as isize,
-        );
         let processes = table(
             114,
-            w!("Общий I/O записи процессов: все назначения, не только диск"),
-            PROCESS_COLUMNS,
+            &PROCESS_WIDTHS,
+            &tr!(lang, process_columns),
             4..=8,
             true,
         )?;
         if !unsafe { SetWindowSubclass(processes, Some(process_input), 1, parent.0 as usize) }
             .as_bool()
         {
-            return Err(Error::new(
-                E_FAIL,
-                "Не удалось включить раскрытие строк таблицы.",
-            ));
+            return Err(Error::new(E_FAIL, tr!(lang, disclosure_failed)));
         }
-        let note = child(
-            WC_STATICW,
-            w!(
-                "I/O записи включает все диски, сеть, каналы и устройства. «Учтено за 24 ч» — время наблюдения. «—» — нет измерения."
-            ),
-            115,
-            WINDOW_STYLE(0),
-            WINDOW_EX_STYLE(0),
-        )?;
+        let note = child(WC_STATICW, 115, WINDOW_STYLE(0), WINDOW_EX_STYLE(0))?;
         send(summary, LVM_SETITEMCOUNT, display::SUMMARY_ROWS, 0);
         let ui = Self {
             label,
@@ -333,6 +273,8 @@ impl Controls {
             exit,
             summary,
             hourly_only,
+            language_label,
+            language_box,
             status,
             caption,
             search_label,
@@ -343,12 +285,94 @@ impl Controls {
             scale,
             names: RefCell::new(Vec::new()),
             last_status: Default::default(),
-            last_caption: RefCell::new(PROCESS_CAPTION.into()),
+            last_caption: Default::default(),
             process_table: Default::default(),
         };
-        let sort = ui.process_table.borrow().sort();
-        ui.update_sort_header(None, sort);
+        ui.set_language(parent, lang, LanguageChoice::System)?;
         Ok(ui)
+    }
+
+    pub(super) fn language(&self) -> Language {
+        self.process_table.borrow().language
+    }
+
+    pub(super) fn selected_language(&self) -> Option<LanguageChoice> {
+        LanguageChoice::ALL
+            .get(send(self.language_box, CB_GETCURSEL, 0, 0) as usize)
+            .copied()
+    }
+
+    pub(super) fn set_language(
+        &self,
+        parent: HWND,
+        lang: Language,
+        choice: LanguageChoice,
+    ) -> Result<()> {
+        for (hwnd, text) in [
+            (parent, tr!(lang, title)),
+            (self.label, tr!(lang, disk)),
+            (self.path, tr!(lang, path)),
+            (self.analysis, tr!(lang, analysis)),
+            (self.exit, tr!(lang, exit)),
+            (self.summary, tr!(lang, summary_title)),
+            (self.processes, tr!(lang, processes_title)),
+            (self.hourly_only, tr!(lang, hourly_only)),
+            (self.language_label, tr!(lang, language)),
+            (self.search_label, tr!(lang, search)),
+            (self.note, tr!(lang, footnote)),
+        ] {
+            unsafe { SetWindowTextW(hwnd, &HSTRING::from(text))? };
+        }
+        let failure = || Error::new(E_FAIL, tr!(lang, language_failed));
+        if send(
+            self.search,
+            EM_SETCUEBANNER,
+            1,
+            HSTRING::from(tr!(lang, search_hint)).as_ptr() as isize,
+        ) == 0
+        {
+            return Err(failure());
+        }
+        let summary_labels: [&str; SUMMARY_WIDTHS.len()] = tr!(lang, summary_columns);
+        let process_labels: [&str; PROCESS_WIDTHS.len()] = tr!(lang, process_columns);
+        for (hwnd, labels) in [
+            (self.summary, summary_labels.as_slice()),
+            (self.processes, process_labels.as_slice()),
+        ] {
+            for (index, label) in labels.iter().enumerate() {
+                let mut wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+                let column = LVCOLUMNW {
+                    mask: LVCF_TEXT,
+                    pszText: PWSTR(wide.as_mut_ptr()),
+                    ..Default::default()
+                };
+                if send(hwnd, LVM_SETCOLUMNW, index, &raw const column as isize) == 0 {
+                    return Err(Error::new(E_FAIL, tr!(lang, column_failed)));
+                }
+            }
+        }
+        send(self.language_box, CB_RESETCONTENT, 0, 0);
+        for option in LanguageChoice::ALL {
+            let text = HSTRING::from(option.label(lang));
+            let index = send(self.language_box, CB_ADDSTRING, 0, text.as_ptr() as isize);
+            if index < 0
+                || (option == choice
+                    && send(self.language_box, CB_SETCURSEL, index as usize, 0) < 0)
+            {
+                return Err(failure());
+            }
+        }
+        let (snapshot, sort) = {
+            let mut table = self.process_table.borrow_mut();
+            table.language = lang;
+            (table.snapshot().clone(), table.sort())
+        };
+        self.update_processes(snapshot, sort);
+        self.update_sort_header(None, sort);
+        unsafe {
+            let _ = InvalidateRect(Some(self.summary), None, false);
+        }
+        Ok(())
     }
 
     pub(super) fn layout(&self, parent: HWND, scale: Scale) {
@@ -378,7 +402,7 @@ impl Controls {
             let _ = GetWindowRect(header, &mut hdr);
         }
         send(self.summary, LVM_GETITEMRECT, 0, &raw mut row as isize);
-        let columns: i32 = (0..SUMMARY_COLUMNS.len())
+        let columns: i32 = (0..SUMMARY_WIDTHS.len())
             .map(|i| send(self.summary, LVM_GETCOLUMNWIDTH, i, 0) as i32)
             .sum();
         let scrollbar = if columns + x(5) > width {
@@ -391,12 +415,37 @@ impl Controls {
                 .max(x(94))
                 + scrollbar;
         let check_y = x(44) + summary_height + x(4);
-        let status_y = check_y + x(24);
+        let language_y = if width < x(720) {
+            check_y + x(24)
+        } else {
+            check_y
+        };
+        let status_y = language_y + x(30);
         let caption_y = status_y + x(76 + 9);
         let table_y = caption_y + x(30);
         let foot_y = rc.bottom - x(43);
         at(self.summary, x(12), x(44), width, summary_height);
-        at(self.hourly_only, x(12), check_y, width, x(20));
+        let language_x = rc.right - x(12 + 132);
+        let label_x = language_x - x(70);
+        at(
+            self.hourly_only,
+            x(12),
+            check_y,
+            if language_y == check_y {
+                label_x - x(20)
+            } else {
+                width
+            },
+            x(20),
+        );
+        at(
+            self.language_label,
+            label_x,
+            language_y + x(2),
+            x(68),
+            x(21),
+        );
+        at(self.language_box, language_x, language_y, x(132), x(120));
         at(self.status, x(12), status_y, width, x(76));
         let search_width = (width / 3).clamp(x(180), x(288));
         let search_x = rc.right - x(12) - search_width;
@@ -461,7 +510,10 @@ impl Controls {
         let index = self.selected_row();
         let table = self.process_table.borrow();
         let row = table.row(index)?;
-        Some((display::io_report(table.snapshot(), row), row.live))
+        Some((
+            display::io_report(self.language(), table.snapshot(), row),
+            row.live,
+        ))
     }
 
     pub(super) fn shows(&self, s: &Arc<Snapshot>) -> bool {
@@ -522,7 +574,7 @@ impl Controls {
 
     pub(super) fn sort_processes(&self, click: &NMLISTVIEW) -> bool {
         let column = click.iSubItem as usize;
-        if click.hdr.hwndFrom != self.processes || column >= PROCESS_COLUMNS.len() {
+        if click.hdr.hwndFrom != self.processes || column >= PROCESS_WIDTHS.len() {
             return false;
         }
         let (snapshot, previous) = {
@@ -575,7 +627,7 @@ impl Controls {
     }
 
     pub(super) fn update_status(&self, s: &Snapshot, tray_available: bool) {
-        let text = display::status(s, tray_available);
+        let text = display::status(self.language(), s, tray_available);
         if *self.last_status.borrow() == text {
             return;
         }
@@ -651,23 +703,26 @@ impl Controls {
 
         let caption = {
             let table = self.process_table.borrow();
+            let lang = self.language();
             let prefix = match table.filtered_count() {
-                Some(0) => "Совпадений нет".into(),
-                Some(n) => format!("Процессы: {n}"),
-                None => "Процессы".into(),
+                Some(0) => tr!(lang, no_matches).into(),
+                Some(n) => tr!(lang, count_processes, n),
+                None => tr!(lang, processes).into(),
             };
             if table.sort().column == CYCLES_COLUMN {
                 match &table.snapshot().cycle_snapshot {
-                    Some(s) => format!(
-                        "{prefix}   ·   Циклы: снимок {} назад   ·   F5 — обновить",
-                        display::snapshot_age(s.at)
+                    Some(s) => tr!(
+                        lang,
+                        snapshot_caption,
+                        prefix,
+                        display::snapshot_age(lang, s.at)
                     ),
-                    None => format!("{prefix}   ·   Получение снимка циклов…"),
+                    None => tr!(lang, getting_cycles, prefix),
                 }
             } else if table.filtered_count().is_none() {
-                PROCESS_CAPTION.into()
+                tr!(lang, process_caption).into()
             } else {
-                format!("{prefix}   ·   ▸ подробности")
+                tr!(lang, details_caption, prefix)
             }
         };
         if *self.last_caption.borrow() != caption {
@@ -766,7 +821,7 @@ impl Controls {
                 );
             } else {
                 let mut left = draw.rc.left;
-                for column in 0..PROCESS_COLUMNS.len() {
+                for column in 0..PROCESS_WIDTHS.len() {
                     let right = left + send(self.processes, LVM_GETCOLUMNWIDTH, column, 0) as i32;
                     if right > 0 && left < rect.right {
                         draw_text(
@@ -832,7 +887,7 @@ impl Controls {
         let table = self.process_table.borrow();
         let n = i.iItem as usize;
         let text = if info.hdr.hwndFrom == self.summary {
-            display::summary_cell(table.snapshot(), n, i.iSubItem)
+            display::summary_cell(self.language(), table.snapshot(), n, i.iSubItem)
         } else if info.hdr.hwndFrom == self.processes {
             table.cell(n, i.iSubItem)
         } else {
@@ -840,5 +895,79 @@ impl Controls {
         };
         let buffer = unsafe { std::slice::from_raw_parts_mut(i.pszText.0, i.cchTextMax as usize) };
         display::write_wide(buffer, &text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::Window;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    #[test]
+    fn both_native_headers_display_the_new_labels_after_each_language_switch() -> Result<()> {
+        let instance = unsafe { GetModuleHandleW(None)? }.into();
+        unsafe {
+            InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            })
+            .ok()?;
+        }
+        let window = Window(unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                WC_STATICW,
+                w!(""),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?
+        });
+        let ui = Controls::new(window.0, instance, Scale(96), Language::English)?;
+        send(ui.processes, LVM_SETCOLUMNWIDTH, 1, 180);
+        for choice in [
+            LanguageChoice::Russian,
+            LanguageChoice::English,
+            LanguageChoice::System,
+        ] {
+            let lang = choice.resolve(Language::Russian);
+            ui.set_language(window.0, lang, choice)?;
+            for (list, labels) in [
+                (ui.summary, tr!(lang, summary_columns).as_slice()),
+                (ui.processes, tr!(lang, process_columns).as_slice()),
+            ] {
+                let header = HWND(send(list, LVM_GETHEADER, 0, 0) as *mut _);
+                for (i, &label) in labels.iter().enumerate() {
+                    let mut buf = [0u16; 64];
+                    let mut item = HDITEMW {
+                        mask: HDI_TEXT | HDI_FORMAT,
+                        pszText: PWSTR(buf.as_mut_ptr()),
+                        cchTextMax: buf.len() as i32,
+                        ..Default::default()
+                    };
+                    assert_ne!(send(header, HDM_GETITEMW, i, &raw mut item as isize), 0);
+                    let len = buf.iter().position(|&c| c == 0).unwrap();
+                    assert_eq!(
+                        String::from_utf16_lossy(&buf[..len]),
+                        label,
+                        "column {i}: {:?}",
+                        item.fmt
+                    );
+                    assert_ne!(item.fmt.0 & HDF_STRING.0, 0, "{label} is not drawn");
+                    if list == ui.processes && i == ui.process_table.borrow().sort().column {
+                        assert_ne!(item.fmt.0 & HDF_SORTDOWN.0, 0, "lost the sort arrow");
+                    }
+                }
+            }
+            assert_eq!(send(ui.processes, LVM_GETCOLUMNWIDTH, 1, 0), 180);
+        }
+        Ok(())
     }
 }

@@ -1,4 +1,4 @@
-use crate::types::ProcRaw;
+use crate::types::{Notice, ProcRaw};
 use std::{
     collections::HashMap,
     slice,
@@ -23,11 +23,11 @@ type ServiceNames = HashMap<u32, Vec<String>>;
 pub(super) struct Services {
     next_refresh: Option<Instant>,
     labels: HashMap<(u32, u64), Arc<str>>,
-    note: Option<String>,
+    note: Option<Notice>,
 }
 
 impl Services {
-    pub(super) fn annotate(&mut self, processes: &mut [ProcRaw]) -> Option<&str> {
+    pub(super) fn annotate(&mut self, processes: &mut [ProcRaw]) -> Option<&Notice> {
         let now = Instant::now();
         if !processes.is_empty() && self.next_refresh.is_none_or(|next| now >= next) {
             self.next_refresh = Some(now + REFRESH_INTERVAL);
@@ -36,7 +36,7 @@ impl Services {
         for process in processes {
             process.services = self.labels.get(&(process.pid, process.started)).cloned();
         }
-        self.note.as_deref()
+        self.note.as_ref()
     }
 
     fn replace_labels(&mut self, processes: &[ProcRaw], services: Result<ServiceNames>) {
@@ -51,7 +51,7 @@ impl Services {
                 }));
                 None
             }
-            Err(error) => Some(format!("Список служб недоступен: {error}")),
+            Err(error) => Some(Notice::ServicesUnavailable(error.to_string())),
         };
     }
 }

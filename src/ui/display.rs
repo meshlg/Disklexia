@@ -1,43 +1,39 @@
 use std::{borrow::Cow, cmp::Ordering, num::NonZeroU64, sync::Arc, time::Instant};
 
+use crate::i18n::{Language, tr};
 use crate::types::{
-    DetailRequests, DiskWriteStatus, ProcessDetails, ProcessKey, Row, Snapshot, Totals,
+    DetailRequests, DiskWriteStatus, ObserverStatus, ProcessDetails, ProcessKey, Row, Snapshot,
+    Totals,
 };
 
 const MISSING: &str = "—";
 pub(super) const SUMMARY_ROWS: usize = 3;
 pub(super) const CYCLES_COLUMN: usize = 2;
 
-fn bytes(value: f64) -> String {
+fn bytes(lang: Language, value: f64) -> String {
     let mut n = value;
-    let mut unit = "Б";
-    for larger in ["кБ", "МБ", "ГБ", "ТБ", "ПБ", "ЭБ"] {
-        if n < 1000.0 {
-            break;
-        }
+    let units = tr!(lang, byte_units);
+    let mut i = 0;
+    while n >= 1000.0 && i + 1 < units.len() {
         n /= 1000.0;
-        unit = larger;
+        i += 1;
     }
-    if unit == "Б" {
-        format!("{n:.0} Б")
-    } else {
-        format!("{n:.1} {unit}").replace('.', ",")
-    }
+    format!("{} {}", lang.decimal(n, usize::from(i != 0)), units[i])
 }
 
-fn coverage(ms: u64) -> String {
+fn coverage(lang: Language, ms: u64) -> String {
     let secs = ms / 1000;
     match secs {
         0 if ms == 0 => MISSING.into(),
-        0 => "< 1 с".into(),
-        1..60 => format!("{secs} с"),
-        60..3600 => format!("{} мин {} с", secs / 60, secs % 60),
-        _ => format!("{} ч {} мин", secs / 3600, secs / 60 % 60),
+        0 => tr!(lang, subsecond).into(),
+        1..60 => tr!(lang, seconds, secs),
+        60..3600 => tr!(lang, minutes_seconds, secs / 60, secs % 60),
+        _ => tr!(lang, hours_minutes, secs / 3600, secs / 60 % 60),
     }
 }
 
-pub(super) fn snapshot_age(at: Instant) -> String {
-    coverage((at.elapsed().as_millis() as u64).max(1))
+pub(super) fn snapshot_age(lang: Language, at: Instant) -> String {
+    coverage(lang, (at.elapsed().as_millis() as u64).max(1))
 }
 
 // The engine supplies measured volumes, not estimates for the missed intervals.
@@ -51,28 +47,30 @@ fn measured_volume(totals: &Totals, column: i32) -> Option<u64> {
     (covered != 0).then_some(value)
 }
 
-fn metric(totals: &Totals, column: i32) -> Cow<'static, str> {
+fn metric(lang: Language, totals: &Totals, column: i32) -> Cow<'static, str> {
     match column {
-        0 => totals
-            .rate
-            .map_or(MISSING.into(), |rate| format!("{}/с", bytes(rate)).into()),
-        1..=3 => measured_volume(totals, column).map_or(MISSING.into(), |n| bytes(n as f64).into()),
+        0 => totals.rate.map_or(MISSING.into(), |rate| {
+            tr!(lang, per_second, bytes(lang, rate)).into()
+        }),
+        1..=3 => {
+            measured_volume(totals, column).map_or(MISSING.into(), |n| bytes(lang, n as f64).into())
+        }
         _ => MISSING.into(),
     }
 }
 
-pub(super) fn summary_cell(s: &Snapshot, row: usize, column: i32) -> Cow<'_, str> {
+pub(super) fn summary_cell(lang: Language, s: &Snapshot, row: usize, column: i32) -> Cow<'_, str> {
     let rows: [_; SUMMARY_ROWS] = [
-        ("Диск · чтение", &s.disk_read),
-        ("Диск · запись", &s.disk_write),
-        ("Сеть ПК · отправка", &s.network_sent),
+        (tr!(lang, disk_read), &s.disk_read),
+        (tr!(lang, disk_write), &s.disk_write),
+        (tr!(lang, net_send), &s.network_sent),
     ];
     let Some(&(label, totals)) = rows.get(row) else {
         return "".into();
     };
     match column {
         0 => label.into(),
-        1..=4 => metric(totals, column - 1),
+        1..=4 => metric(lang, totals, column - 1),
         _ => "".into(),
     }
 }
@@ -81,34 +79,37 @@ fn services(row: &Row) -> Option<&str> {
     row.services.as_deref().filter(|s| !s.is_empty())
 }
 
-pub(super) fn process_cell(row: &Row, column: i32) -> Cow<'_, str> {
+pub(super) fn process_cell(lang: Language, row: &Row, column: i32) -> Cow<'_, str> {
     match column {
         0 => row.pid.to_string().into(),
         1 => row.name.as_ref().into(),
         3 => services(row).unwrap_or(MISSING).into(),
-        4..=7 => metric(&row.io, column - 4),
-        8 => coverage(row.io.covered_ms).into(),
-        9 => row.status.into(),
+        4..=7 => metric(lang, &row.io, column - 4),
+        8 => coverage(lang, row.io.covered_ms).into(),
+        9 => lang.process_status(row.status).into(),
         _ => "".into(),
     }
 }
 
-fn io_line(label: &str, totals: &Totals) -> String {
+fn io_line(lang: Language, label: &str, totals: &Totals) -> String {
     if totals.hour_ms == 0 {
-        return format!("{label}: нет измерений за последний час.");
+        return tr!(lang, no_hour, label);
     }
-    format!(
-        "{label}: {} сейчас; {} за {} наблюдения.",
-        metric(totals, 0),
-        bytes(totals.hour as f64),
-        coverage(totals.hour_ms)
+    tr!(
+        lang,
+        io_line,
+        label,
+        metric(lang, totals, 0),
+        bytes(lang, totals.hour as f64),
+        coverage(lang, totals.hour_ms)
     )
 }
 
-fn disk_label(s: &Snapshot) -> String {
-    format!(
-        "Запись на диск ({})",
-        s.selected.as_deref().unwrap_or("не выбран")
+fn disk_label(lang: Language, s: &Snapshot) -> String {
+    tr!(
+        lang,
+        disk_label,
+        s.selected.as_deref().unwrap_or(tr!(lang, not_selected))
     )
 }
 
@@ -117,31 +118,30 @@ fn io_exceeds_disk_and_network(s: &Snapshot, row: &Row) -> bool {
         (Some(io), Some(disk), Some(sent)) if io > disk && io > sent)
 }
 
-pub(super) fn io_report(s: &Snapshot, row: &Row) -> String {
-    let mut report = format!(
-        "{} · PID {}\nСнимок при открытии. Объёмы — за последний час, только по доступным отсчётам.\n\n{}\n{}\n{}",
+pub(super) fn io_report(lang: Language, s: &Snapshot, row: &Row) -> String {
+    let mut report = tr!(
+        lang,
+        report_header,
         row.name,
         row.pid,
-        io_line("Общий I/O записи процесса", &row.io),
-        io_line(&disk_label(s), &s.disk_write),
-        io_line("Отправка в сеть со всего ПК", &s.network_sent),
+        io_line(lang, tr!(lang, process_io), &row.io),
+        io_line(lang, &disk_label(lang, s), &s.disk_write),
+        io_line(lang, tr!(lang, pc_network), &s.network_sent),
     );
     if row.io_above_baseline {
-        report.push_str("\nОбщий I/O выше обычного для этого процесса. Это сравнение с его историей, не предупреждение о диске.");
+        report.push_str(tr!(lang, report_baseline));
     }
     if io_exceeds_disk_and_network(s, row) {
-        report.push_str("\n\nВ последнем интервале ни запись на выбранный диск, ни отправка по сети не достигали скорости I/O этого процесса.");
+        report.push_str(tr!(lang, report_comparison));
     }
-    report.push_str("\n\nДиск и сеть показаны для всего ПК. Сеть — отправка через физические адаптеры, включая локальную сеть. Вычитать эти объёмы из I/O процесса нельзя. Он учитывает и файловый кэш, другие диски, каналы между процессами и устройства. «—» означает, что измерения нет.");
+    report.push_str(tr!(lang, report_scope));
     if row.live {
-        report.push_str(&format!(
-            "\n\nДля проверки текущей активности: в «Мониторе ресурсов» выберите PID {}. «Диск» → «Работа диска» показывает файлы, «Сеть» → «Сетевая активность» — адреса и отправку. Сверьте PID: номера используются повторно.", row.pid
-        ));
+        report.push_str(&tr!(lang, report_live, row.pid));
         if row.name.eq_ignore_ascii_case("code") || row.name.eq_ignore_ascii_case("code.exe") {
-            report.push_str(" Роль этого PID в VS Code покажет команда «Developer: Open Process Explorer» в палитре команд.");
+            report.push_str(tr!(lang, report_code));
         }
     } else {
-        report.push_str("\n\nНет текущего отсчёта для этого экземпляра процесса. Его прошлые операции по PID восстановить нельзя.");
+        report.push_str(tr!(lang, report_inactive));
     }
     report
 }
@@ -173,7 +173,7 @@ impl ProcessSort {
         }
     }
 
-    fn compare(self, a: &Row, b: &Row, snapshot: &Snapshot) -> Ordering {
+    fn compare(self, lang: Language, a: &Row, b: &Row, snapshot: &Snapshot) -> Ordering {
         let text = |a: &&str, b: &&str| {
             a.chars()
                 .flat_map(char::to_lowercase)
@@ -200,7 +200,11 @@ impl ProcessSort {
                 NonZeroU64::new(b.io.covered_ms),
                 NonZeroU64::cmp,
             ),
-            9 => self.values(Some(a.status), Some(b.status), text),
+            9 => self.values(
+                Some(lang.process_status(a.status)),
+                Some(lang.process_status(b.status)),
+                text,
+            ),
             _ => Ordering::Equal,
         };
         order.then_with(|| (a.pid, a.started).cmp(&(b.pid, b.started)))
@@ -224,6 +228,7 @@ impl ProcessSort {
 
 #[derive(Default)]
 pub(super) struct ProcessTable {
+    pub(super) language: Language,
     snapshot: Arc<Snapshot>,
     sort: ProcessSort,
     order: Vec<usize>,
@@ -269,16 +274,12 @@ pub(super) enum Disclosure {
     Close,
 }
 
-fn decimal(n: f64) -> String {
-    format!("{n:.2}").replace('.', ",")
-}
-
-fn grouped(n: u64) -> String {
+fn grouped(lang: Language, n: u64) -> String {
     let digits = n.to_string();
     let mut result = String::new();
     for (i, digit) in digits.bytes().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            result.push(' ');
+            result.push(tr!(lang, group_separator));
         }
         result.push(char::from(digit));
     }
@@ -286,6 +287,7 @@ fn grouped(n: u64) -> String {
 }
 
 fn detail_lines(
+    lang: Language,
     s: &Snapshot,
     row: &Row,
     details: Option<&ProcessDetails>,
@@ -293,12 +295,12 @@ fn detail_lines(
 ) {
     if row.live {
         match details.map(|d| d.cpu.as_ref()) {
-            None => add(Line::Cpu, "ЦП · ожидание очередного снимка…".into()),
-            Some(Err(message)) => add(Line::Cpu, message.clone()),
+            None => add(Line::Cpu, tr!(lang, cpu_wait).into()),
+            Some(Err(message)) => add(Line::Cpu, tr!(lang, cpu_error, message)),
             Some(Ok(cpu)) => {
                 let cores = cpu
                     .core_equivalents
-                    .map(decimal)
+                    .map(|v| lang.decimal(v, 2))
                     .unwrap_or_else(|| MISSING.into());
                 let share = cpu
                     .core_equivalents
@@ -306,7 +308,7 @@ fn detail_lines(
                     .map(|v| {
                         format!(
                             "{}%",
-                            decimal(v * 100.0 / f64::from(cpu.logical_processors))
+                            lang.decimal(v * 100.0 / f64::from(cpu.logical_processors), 2)
                         )
                     })
                     .unwrap_or_else(|| MISSING.into());
@@ -315,79 +317,58 @@ fn detail_lines(
                 } else {
                     cpu.logical_processors.to_string()
                 };
-                add(
-                    Line::Cpu,
-                    format!(
-                        "ЦП · {share} от всего ПК   ·   Занято логических ядер в среднем: {cores} из {count}"
-                    ),
-                );
+                add(Line::Cpu, tr!(lang, cpu_detail, share, cores, count));
                 let rate = cpu
                     .cycles_per_second
-                    .map(|v| grouped(v.round() as u64))
+                    .map(|v| grouped(lang, v.round() as u64))
                     .unwrap_or_else(|| MISSING.into());
                 add(
                     Line::Cycles,
-                    format!(
-                        "Циклы ЦП · {} с запуска   ·   {rate} циклов/с за последний интервал",
-                        grouped(cpu.cycles)
-                    ),
+                    tr!(lang, cycles_detail, grouped(lang, cpu.cycles), rate),
                 );
             }
         }
     } else {
-        add(
-            Line::Cpu,
-            "Нет текущего отсчёта этого экземпляра. ЦП и дочерние процессы не опрашиваются.".into(),
-        );
+        add(Line::Cpu, tr!(lang, inactive_detail).into());
     }
     add(
         Line::ProcessIo,
-        io_line("Общий I/O записи процесса", &row.io),
+        io_line(lang, tr!(lang, process_io), &row.io),
     );
-    add(Line::Disk, io_line(&disk_label(s), &s.disk_write));
+    add(
+        Line::Disk,
+        io_line(lang, &disk_label(lang, s), &s.disk_write),
+    );
     add(
         Line::Network,
-        io_line("Отправка в сеть со всего ПК", &s.network_sent),
+        io_line(lang, tr!(lang, pc_network), &s.network_sent),
     );
     if row.io_above_baseline {
-        add(
-            Line::Baseline,
-            "I/O выше обычного для этого процесса. Это не дисковое предупреждение.".into(),
-        );
+        add(Line::Baseline, tr!(lang, baseline_detail).into());
     }
     if io_exceeds_disk_and_network(s, row) {
-        add(
-            Line::Comparison,
-            "I/O процесса выше и записи на выбранный диск, и отправки по сети.".into(),
-        );
+        add(Line::Comparison, tr!(lang, comparison_detail).into());
     }
-    add(
-        Line::Scope,
-        "Диск и сеть — данные всего ПК, не доли этого PID. Вычитать их из I/O процесса нельзя."
-            .into(),
-    );
+    add(Line::Scope, tr!(lang, scope_detail).into());
     if row.live {
         if let Some(details) = details {
             let description = match (details.children.len(), details.children_note.is_some()) {
-                (0, false) => "не обнаружены".into(),
-                (0, true) => "нет достоверных данных".into(),
-                (n, _) => format!("обнаружено: {n}"),
+                (0, false) => tr!(lang, no_children).into(),
+                (0, true) => tr!(lang, unknown_children).into(),
+                (n, _) => tr!(lang, child_count, n),
             };
-            add(Line::Children, format!("Дочерние процессы · {description}"));
+            add(Line::Children, tr!(lang, children, description));
             for (key, name) in &details.children {
                 add(Line::Child(*key), format!("↳  {name}   ·   PID {}", key.0));
             }
             if let Some(note) = &details.children_note {
                 add(
                     Line::ChildrenNote,
-                    format!("Список может быть неполным: {note}"),
+                    tr!(lang, children_note, lang.notice(note)),
                 );
             }
         } else {
-            add(
-                Line::Children,
-                "Дочерние процессы · ожидание очередного снимка…".into(),
-            );
+            add(Line::Children, tr!(lang, children_wait).into());
         }
     }
 }
@@ -421,8 +402,10 @@ impl ProcessTable {
                     .strip_suffix(".exe")
                     .is_some_and(|stem| !stem.is_empty() && name == stem)
         }));
-        self.order
-            .sort_unstable_by(|&a, &b| self.sort.compare(&rows[a], &rows[b], &self.snapshot));
+        self.order.sort_unstable_by(|&a, &b| {
+            self.sort
+                .compare(self.language, &rows[a], &rows[b], &self.snapshot)
+        });
     }
 
     pub(super) fn set_filter(&mut self, text: &str, selected: usize) -> Option<usize> {
@@ -470,9 +453,10 @@ impl ProcessTable {
             return format!("{arrow}  {}", row.pid).into();
         }
         if column == CYCLES_COLUMN as i32 {
-            return cycle_value(&self.snapshot, row).map_or(MISSING.into(), |v| grouped(v).into());
+            return cycle_value(&self.snapshot, row)
+                .map_or(MISSING.into(), |v| grouped(self.language, v).into());
         }
-        process_cell(row, column)
+        process_cell(self.language, row, column)
     }
 
     pub(super) fn requests(&self) -> DetailRequests {
@@ -528,7 +512,7 @@ impl ProcessTable {
                     .details
                     .get(&key)
                     .filter(|d| d.requested_at == *opened);
-                detail_lines(&self.snapshot, row, details, |line, text| {
+                detail_lines(self.language, &self.snapshot, row, details, |line, text| {
                     if selection.is_some_and(|s| s.1 == Some(line)) {
                         next = Some(self.visible.len());
                     }
@@ -591,66 +575,121 @@ impl ProcessTable {
     }
 }
 
-fn disk_message(s: &Snapshot) -> Cow<'static, str> {
+fn disk_message(lang: Language, s: &Snapshot) -> Cow<'static, str> {
     let (value, observed, window, limit) = match s.disk_status {
         DiskWriteStatus::Waiting => {
-            return "ожидание двух последовательных отсчётов записи…".into();
+            return tr!(lang, disk_wait).into();
         }
-        DiskWriteStatus::Unavailable => return "нет текущих данных о записи.".into(),
+        DiskWriteStatus::Unavailable => return tr!(lang, disk_unavailable).into(),
         DiskWriteStatus::WithinLimits if s.hourly_disk_alerts_only => {
-            return "порог записи не превышен (1 ГБ за час).".into();
+            return tr!(lang, disk_ok_hour).into();
         }
         DiskWriteStatus::WithinLimits => {
-            return "пороги записи не превышены (100 МБ за 10 мин и 1 ГБ за час).".into();
+            return tr!(lang, disk_ok).into();
         }
         DiskWriteStatus::OverTenMinutes => (
             s.disk_write.ten,
             s.disk_write.ten_ms,
-            "за последние 10 мин",
+            tr!(lang, last_ten),
             DiskWriteStatus::TEN_MIN_LIMIT,
         ),
         DiskWriteStatus::OverHour => (
             s.disk_write.hour,
             s.disk_write.hour_ms,
-            "за последний час",
+            tr!(lang, last_hour),
             DiskWriteStatus::HOUR_LIMIT,
         ),
     };
-    let mut amount = bytes(value as f64);
-    let threshold = bytes(limit as f64);
+    let mut amount = bytes(lang, value as f64);
+    let threshold = bytes(lang, limit as f64);
     if amount == threshold {
-        amount = format!("{value} Б"); // Do not display equal rounded numbers as an excess.
+        amount = format!("{value} {}", tr!(lang, byte_units)[0]); // Do not display equal rounded numbers as an excess.
     }
-    format!("записано {amount} {window} (порог {threshold}; наблюдение {}). Процесс-источник не установлен.", coverage(observed)).into()
+    tr!(
+        lang,
+        disk_alert,
+        amount,
+        window,
+        threshold,
+        coverage(lang, observed)
+    )
+    .into()
 }
 
-pub(super) fn status(s: &Snapshot, tray_available: bool) -> String {
-    let mut text = format!(
-        "Физический диск {} — {}\r\nСамоконтроль Disklexia{}: {}",
-        s.selected.as_deref().unwrap_or("не выбран"),
-        disk_message(s),
-        if s.observer_alert {
-            " — предупреждение"
+fn observer_text(lang: Language, observer: &ObserverStatus) -> Cow<'static, str> {
+    let m = match observer {
+        ObserverStatus::Waiting => return tr!(lang, waiting).into(),
+        ObserverStatus::Stopped => return tr!(lang, stopped).into(),
+        ObserverStatus::Measured(m) => m,
+    };
+    let issues: Vec<_> = [
+        (m.high_cpu, tr!(lang, high_cpu)),
+        (m.high_ram, tr!(lang, high_ram)),
+        (m.growing_ram, tr!(lang, growing_ram)),
+    ]
+    .into_iter()
+    .filter_map(|(active, text)| active.then_some(text))
+    .collect();
+    let cpu = m.cpu_percent.map(|n| format!("{}%", lang.decimal(n, 2)));
+    let memory = m.private_bytes.map(|n| {
+        format!(
+            "{} {}",
+            lang.decimal(n as f64 / 1_048_576.0, 1),
+            tr!(lang, mib)
+        )
+    });
+    let io = m
+        .write_bytes
+        .map(|n| format!("{n} {}", tr!(lang, byte_units)[0]));
+    tr!(
+        lang,
+        observer,
+        cpu.as_deref().unwrap_or(MISSING),
+        memory.as_deref().unwrap_or(MISSING),
+        if issues.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", issues.join("; "))
+        },
+        io.as_deref().unwrap_or(MISSING),
+        if m.recent_writes {
+            tr!(lang, recent_writes)
+        } else {
+            ""
+        }
+    )
+    .into()
+}
+
+pub(super) fn status(lang: Language, s: &Snapshot, tray_available: bool) -> String {
+    let mut text = tr!(
+        lang,
+        status_text,
+        s.selected.as_deref().unwrap_or(tr!(lang, not_selected)),
+        disk_message(lang, s),
+        if s.observer.alert() {
+            tr!(lang, warning)
         } else {
             ""
         },
-        if s.observer.is_empty() {
-            "ожидание данных…"
-        } else {
-            &s.observer
-        },
+        observer_text(lang, &s.observer),
     );
     if !s.notes.is_empty() {
-        text.push_str("\r\nПримечания: ");
-        text.push_str(&s.notes);
+        text.push_str(tr!(lang, notes));
+        for (i, note) in s.notes.iter().enumerate() {
+            if i != 0 {
+                text.push_str("  ");
+            }
+            text.push_str(&lang.notice(note));
+        }
     }
     if let Some(cycles) = &s.cycle_snapshot
         && cycles.unavailable > 0
     {
-        text.push_str(&format!("\r\nСнимок циклов: нет данных для {} процессов (ограничен доступ или изменился список).", cycles.unavailable));
+        text.push_str(&tr!(lang, missing_cycles, cycles.unavailable));
     }
     if !tray_available {
-        text.push_str("\r\nЗначок в области уведомлений недоступен. Окно не будет скрыто; для завершения нажмите «Выход».");
+        text.push_str(tr!(lang, no_tray));
     }
     text
 }
@@ -674,6 +713,8 @@ pub(super) fn write_wide(dst: &mut [u16], text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ProcessStatus;
+    use Language::{English, Russian};
 
     fn row(pid: u32, started: u64, io: Totals) -> Row {
         Row {
@@ -683,7 +724,7 @@ mod tests {
             services: None,
             io,
             io_above_baseline: false,
-            status: "Наблюдается",
+            status: ProcessStatus::Observed,
             live: true,
         }
     }
@@ -835,7 +876,10 @@ mod tests {
     fn open_blocks_follow_their_instances_and_inactive_rows_never_request_cpu() {
         let r = |pid, started| row(pid, started, Totals::default());
         let s = snapshot(vec![r(1, 10), r(2, 20)]);
-        let mut table = ProcessTable::default();
+        let mut table = ProcessTable {
+            language: Russian,
+            ..Default::default()
+        };
         table.update(s.clone(), table.sort(), usize::MAX);
         assert!(table.requests().is_empty());
         table.disclose(0, Disclosure::Open).unwrap();
@@ -918,7 +962,10 @@ mod tests {
     fn inline_metrics_are_scoped_and_old_detail_samples_do_not_survive_reopening() {
         use crate::types::ProcessCpu;
         let row = || row(8, 2, Totals::default());
-        let mut table = ProcessTable::default();
+        let mut table = ProcessTable {
+            language: Russian,
+            ..Default::default()
+        };
         table.update(snapshot(vec![row()]), table.sort(), usize::MAX);
         table.disclose(0, Disclosure::Open).unwrap();
         let request = table.requests()[&(8, 2)];
@@ -961,13 +1008,21 @@ mod tests {
         ] {
             assert!(measured.contains(expected), "{measured}");
         }
+        table.language = English;
+        assert_eq!(table.update(s.clone(), table.sort(), 1), Some(1));
+        let english = text(&table);
+        assert!(
+            english.contains("12.50% of the whole PC")
+                && english.contains("12,345,000 since launch")
+        );
+        assert_eq!(table.requests()[&(8, 2)], request);
         table.disclose(0, Disclosure::Close).unwrap();
         table.disclose(0, Disclosure::Open).unwrap();
         table.update(s, table.sort(), 0);
         let reopened = text(&table);
         assert!(
-            reopened.contains("ожидание")
-                && !reopened.contains("12 345 000")
+            reopened.contains("waiting")
+                && !reopened.contains("12,345,000")
                 && !reopened.contains("PID 9")
         );
     }
@@ -975,7 +1030,7 @@ mod tests {
     #[test]
     fn summary_separates_scopes_and_shows_only_measured_volumes() {
         let mut snap = Snapshot::default();
-        assert_eq!(summary_cell(&snap, 0, 4), "—");
+        assert_eq!(summary_cell(Russian, &snap, 0, 4), "—");
         snap.disk_read = Totals {
             covered_ms: 1200,
             ..Totals::default()
@@ -985,11 +1040,13 @@ mod tests {
             ten_ms: 600_000,
             ..Default::default()
         };
-        assert_eq!(summary_cell(&snap, 0, 1), "—");
-        assert_eq!(summary_cell(&snap, 0, 2), "—"); // No recent coverage, even with valid daily history.
-        assert_eq!(summary_cell(&snap, 0, 4), "0 Б");
-        assert_eq!(summary_cell(&snap, 1, 2), "—");
-        assert_eq!(summary_cell(&snap, 2, 2), "2,0 МБ");
+        assert_eq!(summary_cell(Russian, &snap, 0, 1), "—");
+        assert_eq!(summary_cell(English, &snap, 0, 2), "—"); // No recent coverage, even with valid daily history.
+        assert_eq!(summary_cell(Russian, &snap, 0, 4), "0 Б");
+        assert_eq!(summary_cell(English, &snap, 0, 4), "0 B");
+        assert_eq!(summary_cell(Russian, &snap, 1, 2), "—");
+        assert_eq!(summary_cell(Russian, &snap, 2, 2), "2,0 МБ");
+        assert_eq!(summary_cell(English, &snap, 2, 2), "2.0 MB");
     }
 
     #[test]
@@ -1007,10 +1064,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(process_cell(&process, 5), "124 Б");
-        assert_eq!(process_cell(&process, 6), "16,0 ГБ");
-        assert_eq!(process_cell(&process, 7), "17,0 ГБ");
-        assert_eq!(process_cell(&process, 8), "2 ч 0 мин");
+        assert_eq!(process_cell(Russian, &process, 5), "124 Б");
+        assert_eq!(process_cell(Russian, &process, 6), "16,0 ГБ");
+        assert_eq!(process_cell(Russian, &process, 7), "17,0 ГБ");
+        assert_eq!(process_cell(Russian, &process, 8), "2 ч 0 мин");
+        assert_eq!(process_cell(English, &process, 7), "17.0 GB");
+        assert_eq!(process_cell(English, &process, 8), "2 h 0 min");
     }
 
     #[test]
@@ -1037,16 +1096,19 @@ mod tests {
             )],
             ..Default::default()
         };
-        let text = status(&snap, true);
+        let text = status(Russian, &snap, true);
         assert!(text.contains("3 C: — записано 133,4 МБ за последние 10 мин (порог 100,0 МБ"));
         assert!(!text.contains("ГБ"));
         snap.disk_status = DiskWriteStatus::OverHour;
         snap.disk_write.hour = 1_000_000_001;
         snap.disk_write.hour_ms = 1_980_000;
         assert!(
-            status(&snap, true)
+            status(Russian, &snap, true)
                 .contains("1000000001 Б за последний час (порог 1,0 ГБ; наблюдение 33 мин")
         );
+        assert!(status(English, &snap, true).contains(
+            "1000000001 B written in the last hour (threshold 1.0 GB; observed for 33 min"
+        ));
     }
 
     #[test]
@@ -1070,7 +1132,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let report = io_report(&s, &r);
+        let report = io_report(Russian, &s, &r);
         assert!(report.contains("5,2 МБ/с сейчас; 11,0 ГБ за 33 мин 0 с"));
         assert!(report.contains("(3 C:): 0 Б/с сейчас; 0 Б за 9 с"));
         assert!(report.contains("Отправка в сеть со всего ПК: нет измерений"));
@@ -1081,10 +1143,10 @@ mod tests {
             hour_ms: 9_000,
             ..Default::default()
         };
-        assert!(io_report(&s, &r).contains("не достигали"));
+        assert!(io_report(Russian, &s, &r).contains("не достигали"));
         r.live = false;
         r.io.rate = None;
-        let report = io_report(&s, &r);
+        let report = io_report(Russian, &s, &r);
         assert!(report.contains("20,0 кБ/с сейчас; 180,0 кБ за 9 с"));
         assert!(!report.contains("выберите PID"));
     }

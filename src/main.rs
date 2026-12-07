@@ -3,6 +3,8 @@
 #[cfg(windows)]
 use disklexia::types;
 #[cfg(windows)]
+mod i18n;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 mod ui;
@@ -49,22 +51,21 @@ fn collect(shared: types::Shared, rx: std::sync::mpsc::Receiver<types::Command>,
 
 #[cfg(windows)]
 fn main() {
+    use i18n::{Language, tr};
     use std::sync::mpsc;
-    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-    use windows::core::{HSTRING, w};
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK};
 
     let shared = types::Shared::default();
     let (tx, rx) = mpsc::channel();
     let mut worker = None;
-    let outcome = ui::run(shared.clone(), tx.clone(), |window| {
+    let language = Language::system();
+    let outcome = ui::run(language, shared.clone(), tx.clone(), |window| {
         let unavailable = shared.clone();
         let report = move || {
             let error = types::Snapshot {
                 sampled_at: Some(std::time::Instant::now()),
                 disk_status: types::DiskWriteStatus::Unavailable,
-                observer: "Сбор остановлен из-за внутренней ошибки. Перезапустите наблюдатель."
-                    .into(),
-                observer_alert: true,
+                observer: types::ObserverStatus::Stopped,
                 ..Default::default()
             };
             if unavailable.publish(error) {
@@ -92,12 +93,17 @@ fn main() {
         let _ = thread.join();
     }
     if let Err(error) = outcome {
-        let message = HSTRING::from(format!("Не удалось открыть окно Disklexia: {error}"));
-        let _ = unsafe { MessageBoxW(None, &message, w!("Disklexia"), MB_OK | MB_ICONERROR) };
+        ui::message_box(
+            None,
+            language,
+            &tr!(language, open_failed, error),
+            "Disklexia",
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("Disklexia: для наблюдения требуется Windows 11.");
+    eprintln!("Disklexia requires Windows 11.");
 }
