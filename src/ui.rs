@@ -5,7 +5,6 @@ mod tray;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::mem::size_of;
-use std::os::windows::ffi::OsStringExt;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -13,7 +12,6 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVN_COLUMNCLICK,
     LVN_GETDISPINFOW, LVN_GETINFOTIPW, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, NMLISTVIEW,
@@ -23,12 +21,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F, VK_F5, VK_LEFT, VK_RETURN, VK_RIGHT,
     VK_SPACE,
 };
-use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
 use crate::i18n::{Language, tr};
-use crate::types::{Command, DetailRequests, Shared, Snapshot};
+use crate::types::{Command, DetailRequests, ResetScope, Shared, Snapshot};
 use controls::Controls;
 use display::Disclosure;
 
@@ -36,15 +33,34 @@ const CLASS: PCWSTR = w!("Disklexia.MainWindow");
 const SNAPSHOT_READY: u32 = WM_APP + 1;
 const TRAY_MESSAGE: u32 = WM_APP + 2;
 const DISCLOSE_PROCESS: u32 = WM_APP + 3;
+const RESET_MENU_CLOSED: u32 = WM_APP + 4;
 const ID_EXIT: usize = 101;
 const ID_DISKS: usize = 103;
 const ID_PATH: usize = 104;
-const ID_ANALYSIS: usize = 105;
+const ID_RESET: usize = 105;
 const ID_HOURLY_ONLY: usize = 106;
 const ID_SEARCH: usize = 107;
 const ID_LANGUAGE: usize = 108;
+const RESET_ITEM_FIRST: usize = 200;
+const RESET_ITEM_COUNT: usize = 5;
 const REFRESH_TIMER: usize = 1;
 const FRAME_INTERVAL: Duration = Duration::from_secs(1);
+
+type ResetActions = [Option<(ResetScope, String)>; RESET_ITEM_COUNT];
+
+struct PopupMenu(HMENU);
+impl PopupMenu {
+    fn new() -> Result<Self> {
+        unsafe { CreatePopupMenu().map(Self) }
+    }
+}
+impl Drop for PopupMenu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.0);
+        }
+    }
+}
 
 pub(super) fn message_box(
     hwnd: Option<HWND>,
@@ -111,6 +127,7 @@ struct App {
     quitting: Cell<bool>,
     loop_started: Cell<bool>,
     watched: RefCell<DetailRequests>,
+    reset_actions: RefCell<Option<ResetActions>>,
 }
 
 impl App {
@@ -268,53 +285,113 @@ impl App {
             MB_OK | MB_ICONINFORMATION,
         );
     }
-}
 
-fn open_resource_monitor(hwnd: HWND, lang: Language) -> Result<()> {
-    let mut dir = [0u16; 32768];
-    let len = unsafe { GetSystemDirectoryW(Some(&mut dir)) } as usize;
-    if len == 0 {
-        return Err(Error::from_thread());
+    fn show_reset_menu(&self, hwnd: HWND, ui: &Controls) -> Result<()> {
+        if self.reset_actions.borrow().is_some() {
+            return Ok(());
+        }
+        let lang = ui.language();
+        let disk = ui.history_disk();
+        // A modal menu can dispatch new snapshots. Keep the process selected at invocation.
+        let process = ui.selected_process();
+        let confirm = |name: &str| tr!(lang, reset_confirm_metric, name);
+        let disk_item = |label, scope| {
+            (
+                label,
+                disk.as_ref()
+                    .map(|disk| (scope, confirm(&format!("{label} ({disk})")))),
+            )
+        };
+        let options = [
+            (
+                tr!(lang, reset_all),
+                Some((ResetScope::All, tr!(lang, reset_confirm_all).into())),
+            ),
+            disk_item(tr!(lang, disk_read), ResetScope::DiskRead),
+            disk_item(tr!(lang, disk_write), ResetScope::DiskWrite),
+            (
+                tr!(lang, net_send),
+                Some((ResetScope::NetworkSent, confirm(tr!(lang, net_send)))),
+            ),
+            (
+                tr!(lang, reset_process),
+                process.map(|(key, name)| {
+                    (
+                        ResetScope::Process(key),
+                        confirm(&format!("{name} (PID {})", key.0)),
+                    )
+                }),
+            ),
+        ];
+        let menu = PopupMenu::new()?;
+        unsafe {
+            for (index, (label, action)) in options.iter().enumerate() {
+                let state = if action.is_some() {
+                    MF_ENABLED
+                } else {
+                    MF_GRAYED
+                };
+                AppendMenuW(
+                    menu.0,
+                    MF_STRING | state,
+                    RESET_ITEM_FIRST + index,
+                    &HSTRING::from(*label),
+                )?;
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(ui.reset, &mut rect)?;
+            // Without TPM_RETURNCMD, dismissing the menu is not a tracking failure.
+            self.reset_actions
+                .replace(Some(options.map(|(_, action)| action)));
+            let result = TrackPopupMenu(
+                menu.0,
+                TPM_LEFTBUTTON,
+                rect.left,
+                rect.bottom,
+                None,
+                hwnd,
+                None,
+            )
+            .ok()
+            // Windows queues the selected WM_COMMAND before this cleanup message.
+            .and_then(|()| PostMessageW(Some(hwnd), RESET_MENU_CLOSED, WPARAM(0), LPARAM(0)));
+            if result.is_err() {
+                self.reset_actions.take();
+            }
+            result
+        }
     }
-    if len >= dir.len() {
-        return Err(Error::new(E_FAIL, tr!(lang, directory_too_long)));
-    }
-    let path =
-        std::path::PathBuf::from(std::ffi::OsString::from_wide(&dir[..len])).join("resmon.exe");
-    let path = HSTRING::from(path.as_path());
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_FLAG_NO_UI,
-        hwnd,
-        lpFile: PCWSTR(path.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    unsafe { ShellExecuteExW(&mut info) }
-}
 
-fn show_analysis(hwnd: HWND, ui: &Controls) {
-    let lang = ui.language();
-    let (mut text, live) = ui
-        .selected_report()
-        .unwrap_or_else(|| (tr!(lang, select_analysis).into(), false));
-    let title = tr!(lang, analysis_title);
-    let buttons = if live {
-        text.push_str(tr!(lang, open_resmon));
-        MB_YESNO | MB_DEFBUTTON2
-    } else {
-        MB_OK
-    };
-    if message_box(Some(hwnd), lang, &text, title, buttons | MB_ICONINFORMATION) == IDYES
-        && let Err(error) = open_resource_monitor(hwnd, lang)
-    {
-        message_box(
+    fn confirm_reset(&self, hwnd: HWND, lang: Language, index: usize) -> Result<()> {
+        let (scope, mut text) = self
+            .reset_actions
+            .take()
+            .and_then(|actions| actions.into_iter().nth(index).flatten())
+            .ok_or_else(|| Error::new(E_FAIL, tr!(lang, reset_unavailable)))?;
+        if matches!(scope, ResetScope::All | ResetScope::DiskWrite) {
+            text.push_str(tr!(lang, reset_warning));
+        }
+        match message_box(
             Some(hwnd),
             lang,
-            &tr!(lang, resmon_failed, error),
-            title,
-            MB_OK | MB_ICONERROR,
-        );
+            &text,
+            tr!(lang, reset_title),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) {
+            IDYES => self
+                .commands
+                .send(Command::ResetHistory(scope))
+                .map_err(|_| Error::new(E_FAIL, tr!(lang, reset_stopped))),
+            IDNO => Ok(()),
+            result if result.0 == 0 => {
+                let error = Error::from_thread();
+                Err(Error::new(
+                    error.code(),
+                    tr!(lang, reset_confirm_failed, error),
+                ))
+            }
+            _ => Err(Error::new(E_FAIL, tr!(lang, reset_unavailable))),
+        }
     }
 }
 
@@ -394,6 +471,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 }
             }
             SNAPSHOT_READY => app.update(hwnd, false, false),
+            RESET_MENU_CLOSED => {
+                app.reset_actions.take();
+            }
             WM_TIMER if w.0 == REFRESH_TIMER => {
                 if app.timer.get() {
                     app.pause_frames(hwnd);
@@ -443,9 +523,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                             app.show_path(hwnd, ui);
                         }
                     }
-                    (ID_ANALYSIS, BN_CLICKED) => {
-                        if let Some(ui) = app.controls.get() {
-                            show_analysis(hwnd, ui);
+                    (ID_RESET, BN_CLICKED) if l.0 != 0 => {
+                        if let Some(ui) = app.controls.get()
+                            && let Err(error) = app.show_reset_menu(hwnd, ui)
+                        {
+                            let lang = ui.language();
+                            message_box(
+                                Some(hwnd),
+                                lang,
+                                &tr!(lang, reset_menu_failed, error),
+                                tr!(lang, reset_title),
+                                MB_OK | MB_ICONERROR,
+                            );
+                        }
+                    }
+                    (id, 0)
+                        if l.0 == 0
+                            && (RESET_ITEM_FIRST..RESET_ITEM_FIRST + RESET_ITEM_COUNT)
+                                .contains(&id) =>
+                    {
+                        if let Some(ui) = app.controls.get()
+                            && let Err(error) =
+                                app.confirm_reset(hwnd, ui.language(), id - RESET_ITEM_FIRST)
+                        {
+                            let lang = ui.language();
+                            message_box(
+                                Some(hwnd),
+                                lang,
+                                &tr!(lang, reset_failed, error),
+                                tr!(lang, reset_title),
+                                MB_OK | MB_ICONERROR,
+                            );
                         }
                     }
                     (ID_SEARCH, EN_CHANGE) => {
@@ -598,6 +706,7 @@ pub fn run(
             quitting: Cell::new(false),
             loop_started: Cell::new(false),
             watched: Default::default(),
+            reset_actions: Default::default(),
         });
         let mut area = RECT::default();
         // Went with a standard window size of 1320×910 px so all the controls and tables fit on screen.

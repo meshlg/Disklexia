@@ -39,6 +39,7 @@ fn collect(shared: types::Shared, rx: std::sync::mpsc::Receiver<types::Command>,
             }
             Ok(types::Command::WatchProcesses(requests)) => sampler.watch(requests),
             Ok(types::Command::CaptureCycles(keys)) => sampler.request_cycles(keys),
+            Ok(types::Command::ResetHistory(scope)) => engine.reset_history(scope),
             Ok(types::Command::ResetBaseline) => {
                 engine.reset_baseline();
                 sampler.reset_details();

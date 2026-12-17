@@ -193,6 +193,10 @@ impl Default for Series {
 }
 
 impl Series {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn reset(&mut self) {
         self.prev = None;
         self.rate = None;

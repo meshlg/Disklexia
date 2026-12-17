@@ -118,34 +118,6 @@ fn io_exceeds_disk_and_network(s: &Snapshot, row: &Row) -> bool {
         (Some(io), Some(disk), Some(sent)) if io > disk && io > sent)
 }
 
-pub(super) fn io_report(lang: Language, s: &Snapshot, row: &Row) -> String {
-    let mut report = tr!(
-        lang,
-        report_header,
-        row.name,
-        row.pid,
-        io_line(lang, tr!(lang, process_io), &row.io),
-        io_line(lang, &disk_label(lang, s), &s.disk_write),
-        io_line(lang, tr!(lang, pc_network), &s.network_sent),
-    );
-    if row.io_above_baseline {
-        report.push_str(tr!(lang, report_baseline));
-    }
-    if io_exceeds_disk_and_network(s, row) {
-        report.push_str(tr!(lang, report_comparison));
-    }
-    report.push_str(tr!(lang, report_scope));
-    if row.live {
-        report.push_str(&tr!(lang, report_live, row.pid));
-        if row.name.eq_ignore_ascii_case("code") || row.name.eq_ignore_ascii_case("code.exe") {
-            report.push_str(tr!(lang, report_code));
-        }
-    } else {
-        report.push_str(tr!(lang, report_inactive));
-    }
-    report
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct ProcessSort {
     pub column: usize,
@@ -1112,7 +1084,13 @@ mod tests {
     }
 
     #[test]
-    fn analysis_compares_separate_measurements_and_handles_inactive_rows() {
+    fn inline_details_compare_separate_measurements_and_handle_inactive_rows() {
+        let details = |s: &Snapshot, r: &Row| {
+            let mut lines = Vec::new();
+            detail_lines(Russian, s, r, None, |_, text| lines.push(text));
+            lines.join("\n")
+        };
+        let comparison = tr!(Russian, comparison_detail);
         let mut s = Snapshot {
             selected: Some("3 C:".into()),
             disk_write: Totals {
@@ -1132,23 +1110,24 @@ mod tests {
                 ..Default::default()
             },
         );
-        let report = io_report(Russian, &s, &r);
-        assert!(report.contains("5,2 МБ/с сейчас; 11,0 ГБ за 33 мин 0 с"));
-        assert!(report.contains("(3 C:): 0 Б/с сейчас; 0 Б за 9 с"));
-        assert!(report.contains("Отправка в сеть со всего ПК: нет измерений"));
-        assert!(!report.contains("не достигали"));
+        let text = details(&s, &r);
+        assert!(text.contains("5,2 МБ/с сейчас; 11,0 ГБ за 33 мин 0 с"));
+        assert!(text.contains("(3 C:): 0 Б/с сейчас; 0 Б за 9 с"));
+        assert!(text.contains("Отправка в сеть со всего ПК: нет измерений"));
+        assert!(!text.contains(comparison));
         s.network_sent = Totals {
             rate: Some(20_000.0),
             hour: 180_000,
             hour_ms: 9_000,
             ..Default::default()
         };
-        assert!(io_report(Russian, &s, &r).contains("не достигали"));
+        assert!(details(&s, &r).contains(comparison));
         r.live = false;
         r.io.rate = None;
-        let report = io_report(Russian, &s, &r);
-        assert!(report.contains("20,0 кБ/с сейчас; 180,0 кБ за 9 с"));
-        assert!(!report.contains("выберите PID"));
+        let text = details(&s, &r);
+        assert!(text.contains("20,0 кБ/с сейчас; 180,0 кБ за 9 с"));
+        assert!(text.contains(tr!(Russian, inactive_detail)));
+        assert!(!text.contains(comparison));
     }
 
     #[test]

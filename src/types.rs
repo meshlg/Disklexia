@@ -204,11 +204,21 @@ pub struct Snapshot {
     pub cycle_snapshot: Option<Arc<CycleSnapshot>>,
 }
 
+#[derive(Clone, Copy)]
+pub enum ResetScope {
+    All,
+    DiskRead,
+    DiskWrite,
+    NetworkSent,
+    Process(ProcessKey),
+}
+
 pub enum Command {
     SelectDisk(String),
     HourlyDiskAlertsOnly(bool),
     WatchProcesses(DetailRequests),
     CaptureCycles(Vec<ProcessKey>),
+    ResetHistory(ResetScope),
     ResetBaseline,
     Stop,
 }

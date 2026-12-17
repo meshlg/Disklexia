@@ -4,6 +4,10 @@ Disklexia monitors disk activity on Windows 11 (x64). It shows read and write sp
 
 For comparison, it shows system-wide outbound network traffic and each process's total writes across all destinations, not just the selected drive. Disklexia keeps up to 24 hours of measurements in memory.
 
+To see the write I/O breakdown, click the arrow next to a process's PID, or select the row and press **Right Arrow**.
+
+Use **Reset…** to clear all I/O history, just disk reads, disk writes or network sends, or the I/O history of the selected process. Closing the menu or choosing **No** leaves the history unchanged. Each reset clears the 10-minute, hourly and daily totals in that scope. Collection continues without a restart; a dash appears until the first new measured interval. The selected drive, process filter, expanded rows for remaining processes, and counters since launch are unchanged. Resetting disk write history restarts the measurements used for disk write warnings without changing their thresholds.
+
 Both English and Russian are built in. Disklexia starts in Russian if Windows uses Russian as its display language, and in English otherwise. Use **Language** to switch for the current session or return to **System default**. No preference is saved.
 
 ## Build

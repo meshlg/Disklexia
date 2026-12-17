@@ -6,7 +6,7 @@ use windows::Win32::UI::{Shell::*, WindowsAndMessaging::*};
 use windows::core::{HSTRING, PCWSTR, Result};
 
 use super::display::write_wide;
-use super::{ID_EXIT, TRAY_MESSAGE};
+use super::{ID_EXIT, PopupMenu, TRAY_MESSAGE};
 use crate::i18n::{Language, tr};
 use crate::types::{DiskWriteStatus, Snapshot};
 
@@ -168,16 +168,8 @@ impl Tray {
 }
 
 pub(super) fn menu(hwnd: HWND, lang: Language, p: POINT) -> Result<Option<Action>> {
-    struct Menu(HMENU);
-    impl Drop for Menu {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = DestroyMenu(self.0);
-            }
-        }
-    }
     unsafe {
-        let menu = Menu(CreatePopupMenu()?);
+        let menu = PopupMenu::new()?;
         AppendMenuW(
             menu.0,
             MF_STRING,

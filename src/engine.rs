@@ -1,8 +1,8 @@
 use crate::health::Health;
 use crate::history::{DAY, MIN, Series};
 use crate::types::{
-    DiskWriteStatus, Notice, ObserverStatus, ProcessKey, ProcessStatus, RawSample, Row, Snapshot,
-    disk_number,
+    DiskWriteStatus, Notice, ObserverStatus, ProcessKey, ProcessStatus, RawSample, ResetScope, Row,
+    Snapshot, disk_number,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -21,6 +21,14 @@ struct Process {
     ended: bool,
     anomaly: bool,
     anomaly_minute: Option<u64>,
+}
+
+impl Process {
+    fn clear_history(&mut self) {
+        self.io.clear();
+        self.anomaly = false;
+        self.anomaly_minute = None;
+    }
 }
 
 struct DiskSelection {
@@ -60,10 +68,33 @@ impl Engine {
     }
 
     fn clear_disk(&mut self) {
-        self.reads = Series::default();
-        self.writes = Series::default();
+        self.reads.clear();
+        self.writes.clear();
         self.last_disk_values = (None, None);
         self.disk_absence_confirmed = false;
+    }
+
+    pub fn reset_history(&mut self, scope: ResetScope) {
+        match scope {
+            ResetScope::All => {
+                self.reads.clear();
+                self.writes.clear();
+                self.network_sent.clear();
+                for process in self.processes.values_mut() {
+                    process.clear_history();
+                }
+                self.trimmed_until = 0;
+            }
+            ResetScope::DiskRead => self.reads.clear(),
+            ResetScope::DiskWrite => self.writes.clear(),
+            ResetScope::NetworkSent => self.network_sent.clear(),
+            ResetScope::Process(key) => {
+                // If the instance has aged out, it has no history left to clear.
+                if let Some(process) = self.processes.get_mut(&key) {
+                    process.clear_history();
+                }
+            }
+        }
     }
 
     pub fn reset_baseline(&mut self) {
@@ -461,6 +492,153 @@ mod tests {
         );
         let fresh = e.sample(6000, sample(2_000_000_020));
         assert_eq!((fresh.disk_write.day, fresh.processes[0].io.day), (30, 30));
+    }
+
+    #[test]
+    fn reset_clears_all_windows_in_scope_and_excludes_the_interval_before_the_new_baseline() {
+        use crate::types::{ObserverRaw, Totals};
+
+        let steps = [100, 300, 45, 40, 80];
+        let burst = DiskWriteStatus::HOUR_LIMIT;
+        let sample = |tick: u64| RawSample {
+            disks: disks(
+                500 + tick * steps[0],
+                400 + tick * steps[1] + if tick == 0 { 0 } else { burst },
+                0,
+            ),
+            network_sent: [(1, 90 + tick * steps[2])].into(),
+            processes: vec![
+                process(1, 100 + tick * steps[3]),
+                ProcRaw {
+                    pid: 456,
+                    ..process(1, 200 + tick * steps[4])
+                },
+            ],
+            observer: ObserverRaw {
+                cpu_time_100ns: Some(tick * 200_000),
+                cpu_count: 1,
+                write_bytes: Some(321),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let totals = |s: &Snapshot| {
+            let writes = |pid| s.processes.iter().find(|r| r.pid == pid).unwrap().io;
+            [
+                s.disk_read,
+                s.disk_write,
+                s.network_sent,
+                writes(123),
+                writes(456),
+            ]
+        };
+        let check = |t: Totals, bytes, ms, rate| {
+            assert_eq!([t.ten, t.hour, t.day], [bytes; 3]);
+            assert_eq!([t.ten_ms, t.hour_ms, t.covered_ms], [ms; 3]);
+            assert_eq!(t.rate, rate);
+        };
+
+        for (scope, cleared) in [
+            (ResetScope::All, [true; 5]),
+            (ResetScope::DiskRead, [true, false, false, false, false]),
+            (ResetScope::DiskWrite, [false, true, false, false, false]),
+            (ResetScope::NetworkSent, [false, false, true, false, false]),
+            (
+                ResetScope::Process((123, 1)),
+                [false, false, false, true, false],
+            ),
+        ] {
+            let mut engine = Engine::default();
+            engine.set_hourly_disk_alerts_only(true);
+            engine.sample(0, sample(0));
+            assert_eq!(
+                engine.sample(2000, sample(1)).disk_status,
+                DiskWriteStatus::OverHour
+            );
+            engine.reset_history(scope);
+
+            for tick in 2..=3 {
+                let s = engine.sample(tick * 2000, sample(tick));
+                for (i, t) in totals(&s).into_iter().enumerate() {
+                    let intervals = if cleared[i] { tick - 2 } else { tick };
+                    let before_reset = if i == 1 && !cleared[i] { burst } else { 0 };
+                    check(
+                        t,
+                        before_reset + intervals * steps[i],
+                        intervals * 2000,
+                        (intervals != 0).then(|| steps[i] as f64 / 2.0),
+                    );
+                }
+                assert_eq!(s.selected.as_deref(), Some("0 C:"));
+                assert!(s.hourly_disk_alerts_only);
+                assert!(matches!(
+                    s.observer,
+                    ObserverStatus::Measured(m)
+                        if m.cpu_percent == Some(1.0) && m.write_bytes == Some(321)
+                ));
+                assert_eq!(
+                    s.disk_status,
+                    match (cleared[1], tick) {
+                        (false, _) => DiskWriteStatus::OverHour,
+                        (true, 2) => DiskWriteStatus::Waiting,
+                        (true, _) => DiskWriteStatus::WithinLimits,
+                    }
+                );
+            }
+            if cleared[1] {
+                let mut new_burst = sample(4);
+                *new_burst.disks[0].write.as_mut().unwrap() += burst;
+                assert_eq!(
+                    engine.sample(8000, new_burst).disk_status,
+                    DiskWriteStatus::OverHour
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resetting_an_exited_process_never_clears_a_reused_pid() {
+        let mut engine = Engine::default();
+        let sample = |started, writes| RawSample {
+            processes: vec![process(started, writes)],
+            ..Default::default()
+        };
+        engine.sample(0, sample(1, 100));
+        engine.sample(2000, sample(1, 300));
+        engine.sample(4000, sample(2, 1000));
+        assert_eq!(engine.sample(6000, sample(2, 1090)).processes.len(), 2);
+        for (now, writes) in [(8000, 1180), (10_000, 1270)] {
+            engine.reset_history(ResetScope::Process((123, 1)));
+            let s = engine.sample(now, sample(2, writes));
+            assert_eq!(s.processes.len(), 1);
+            assert_eq!(s.processes[0].key(), (123, 2));
+            assert_eq!(s.processes[0].io.day, writes - 1000);
+        }
+    }
+
+    #[test]
+    fn resetting_process_history_clears_anomaly_within_the_same_minute() {
+        let mut engine = Engine::default();
+        let tick = |now: u64, engine: &mut Engine| {
+            let i = now / 2000;
+            let writes = i.min(900) * 10_000 + i.saturating_sub(900) * 1_000_000;
+            engine.sample(
+                now,
+                RawSample {
+                    processes: vec![process(1, writes)],
+                    ..Default::default()
+                },
+            )
+        };
+        for now in (0..33 * MIN).step_by(2000) {
+            tick(now, &mut engine);
+        }
+        assert!(tick(33 * MIN, &mut engine).processes[0].io_above_baseline);
+        engine.reset_history(ResetScope::Process((123, 1)));
+        tick(33 * MIN + 2000, &mut engine);
+        let next = tick(33 * MIN + 4000, &mut engine);
+        assert_eq!(next.processes[0].io.day, 1_000_000);
+        assert!(!next.processes[0].io_above_baseline);
     }
 
     #[test]

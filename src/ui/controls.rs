@@ -15,8 +15,8 @@ use windows::Win32::UI::{
 use windows::core::{Error, HSTRING, PWSTR, Result, w};
 
 use super::{
-    DISCLOSE_PROCESS, ID_ANALYSIS, ID_DISKS, ID_EXIT, ID_HOURLY_ONLY, ID_LANGUAGE, ID_PATH,
-    ID_SEARCH, Scale, display,
+    DISCLOSE_PROCESS, ID_DISKS, ID_EXIT, ID_HOURLY_ONLY, ID_LANGUAGE, ID_PATH, ID_RESET, ID_SEARCH,
+    Scale, display,
 };
 use crate::i18n::{Language, LanguageChoice, tr};
 use crate::types::{DetailRequests, ProcessKey, Snapshot};
@@ -112,8 +112,8 @@ const PROCESS_WIDTHS: [i32; 10] = [80, 136, 150, 114, 96, 146, 146, 146, 110, 13
 pub(super) struct Controls {
     label: HWND,
     pub disks: HWND,
+    pub(super) reset: HWND,
     path: HWND,
-    analysis: HWND,
     exit: HWND,
     summary: HWND,
     hourly_only: HWND,
@@ -168,8 +168,8 @@ impl Controls {
             WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
             WINDOW_EX_STYLE(0),
         )?;
+        let reset = child(WC_BUTTONW, ID_RESET, WS_TABSTOP, WINDOW_EX_STYLE(0))?;
         let path = child(WC_BUTTONW, ID_PATH, WS_TABSTOP, WINDOW_EX_STYLE(0))?;
-        let analysis = child(WC_BUTTONW, ID_ANALYSIS, WS_TABSTOP, WINDOW_EX_STYLE(0))?;
         let exit = child(WC_BUTTONW, ID_EXIT, WS_TABSTOP, WINDOW_EX_STYLE(0))?;
         let table = |id,
                      widths: &[i32],
@@ -268,8 +268,8 @@ impl Controls {
         let ui = Self {
             label,
             disks,
+            reset,
             path,
-            analysis,
             exit,
             summary,
             hourly_only,
@@ -311,8 +311,8 @@ impl Controls {
         for (hwnd, text) in [
             (parent, tr!(lang, title)),
             (self.label, tr!(lang, disk)),
+            (self.reset, tr!(lang, reset)),
             (self.path, tr!(lang, path)),
-            (self.analysis, tr!(lang, analysis)),
             (self.exit, tr!(lang, exit)),
             (self.summary, tr!(lang, summary_title)),
             (self.processes, tr!(lang, processes_title)),
@@ -386,12 +386,12 @@ impl Controls {
             let _ = MoveWindow(hwnd, left, top, width.max(1), height.max(1), true);
         };
         let exit_x = rc.right - x(12 + 82);
-        let analysis_x = exit_x - x(8 + 112);
-        let path_x = analysis_x - x(8 + 128);
+        let path_x = exit_x - x(8 + 128);
+        let reset_x = path_x - x(8 + 112);
         at(self.label, x(12), x(15), x(118), x(22));
-        at(self.disks, x(132), x(10), path_x - x(140), x(250));
+        at(self.disks, x(132), x(10), reset_x - x(140), x(250));
+        at(self.reset, reset_x, x(8), x(112), x(28));
         at(self.path, path_x, x(8), x(128), x(28));
-        at(self.analysis, analysis_x, x(8), x(112), x(28));
         at(self.exit, exit_x, x(8), x(82), x(28));
 
         // Use the actual header and row heights; system fonts can be larger than the default.
@@ -506,14 +506,17 @@ impl Controls {
             .map(|row| row.pid)
     }
 
-    pub(super) fn selected_report(&self) -> Option<(String, bool)> {
+    pub(super) fn history_disk(&self) -> Option<String> {
+        self.selected_disk()
+            .or_else(|| self.process_table.borrow().snapshot().selected.clone())
+    }
+
+    pub(super) fn selected_process(&self) -> Option<(ProcessKey, Arc<str>)> {
         let index = self.selected_row();
-        let table = self.process_table.borrow();
-        let row = table.row(index)?;
-        Some((
-            display::io_report(self.language(), table.snapshot(), row),
-            row.live,
-        ))
+        self.process_table
+            .borrow()
+            .row(index)
+            .map(|row| (row.key(), row.name.clone()))
     }
 
     pub(super) fn shows(&self, s: &Arc<Snapshot>) -> bool {
@@ -904,8 +907,7 @@ mod tests {
     use crate::ui::Window;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
-    #[test]
-    fn both_native_headers_display_the_new_labels_after_each_language_switch() -> Result<()> {
+    fn create_controls() -> Result<(Window, Controls)> {
         let instance = unsafe { GetModuleHandleW(None)? }.into();
         unsafe {
             InitCommonControlsEx(&INITCOMMONCONTROLSEX {
@@ -931,6 +933,87 @@ mod tests {
             )?
         });
         let ui = Controls::new(window.0, instance, Scale(96), Language::English)?;
+        Ok((window, ui))
+    }
+
+    #[test]
+    fn reset_path_and_exit_follow_toolbar_and_tab_order() -> Result<()> {
+        let (window, ui) = create_controls()?;
+        let scale = ui.scale;
+        ui.layout(window.0, scale);
+        let mut reset = RECT::default();
+        let mut path = RECT::default();
+        let mut exit = RECT::default();
+        unsafe {
+            assert_eq!(
+                GetNextDlgTabItem(window.0, Some(ui.disks), false)?,
+                ui.reset
+            );
+            assert_eq!(GetNextDlgTabItem(window.0, Some(ui.reset), false)?, ui.path);
+            assert_eq!(GetWindow(ui.path, GW_HWNDNEXT)?, ui.exit);
+            assert_eq!(GetNextDlgTabItem(window.0, Some(ui.path), false)?, ui.exit);
+            GetWindowRect(ui.reset, &mut reset)?;
+            GetWindowRect(ui.path, &mut path)?;
+            GetWindowRect(ui.exit, &mut exit)?;
+        }
+        assert_eq!(path.left - reset.right, scale.px(8));
+        assert_eq!(exit.left - path.right, scale.px(8));
+        Ok(())
+    }
+
+    #[test]
+    fn process_reset_updates_the_table_without_losing_filter_selection_or_details() -> Result<()> {
+        use crate::types::{CycleSnapshot, ProcRaw, RawSample, ResetScope};
+        use disklexia::Engine;
+        use std::time::Instant;
+
+        let (_window, ui) = create_controls()?;
+        let mut engine = Engine::default();
+        let key = (123, 1);
+        let cycles = Arc::new(CycleSnapshot {
+            at: Instant::now(),
+            values: [(key, 1234)].into(),
+            unavailable: 0,
+        });
+        let sample = |writes| RawSample {
+            processes: [(123, "writer.exe"), (456, "other.exe")]
+                .into_iter()
+                .map(|(pid, name)| ProcRaw {
+                    pid,
+                    started: key.1,
+                    name: name.into(),
+                    services: None,
+                    writes,
+                    creator_pid: None,
+                })
+                .collect(),
+            cycle_snapshot: Some(cycles.clone()),
+            ..Default::default()
+        };
+        engine.sample(0, sample(100));
+        ui.render(Arc::new(engine.sample(2000, sample(300))), true);
+        unsafe { SetWindowTextW(ui.search, w!("writer"))? };
+        ui.filter_processes();
+        assert!(ui.selected_process().is_none());
+        assert!(ui.disclose(Some(0), Disclosure::Open));
+        let request = ui.requests()[&key];
+        assert_eq!(ui.process_table.borrow().cell(0, 7), "200 B");
+
+        engine.reset_history(ResetScope::Process(ui.selected_process().unwrap().0));
+        ui.render(Arc::new(engine.sample(4000, sample(500))), true);
+
+        assert_eq!(ui.selected_process().unwrap().0, key);
+        assert_eq!(ui.requests()[&key], request);
+        let table = ui.process_table.borrow();
+        assert_eq!(table.filtered_count(), Some(1));
+        assert_eq!(table.cell(0, 7), "—");
+        assert_eq!(table.cell(0, CYCLES_COLUMN as i32), "1,234");
+        Ok(())
+    }
+
+    #[test]
+    fn both_native_headers_display_the_new_labels_after_each_language_switch() -> Result<()> {
+        let (window, ui) = create_controls()?;
         send(ui.processes, LVM_SETCOLUMNWIDTH, 1, 180);
         for choice in [
             LanguageChoice::Russian,
